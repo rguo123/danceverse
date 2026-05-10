@@ -1,22 +1,23 @@
-"""Sample frames from a local dance video and ask Gemini for a summary, a detailed dance description, and style or mood tags."""
+"""Upload a local dance video and ask Gemini for a summary, a detailed dance description, and style or mood tags."""
 
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import os
+import subprocess
+import sys
+import tempfile
+import time
 from pathlib import Path
 
-import cv2
-import numpy as np
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from PIL import Image
 
 
-SUPPORTED_VIDEO_EXTENSIONS = {".mp4", ".mov"}
+SUPPORTED_VIDEO_EXTENSIONS = {".mp4"}
+GEMINI_UPLOAD_DISPLAY_NAME = "dance_video.mp4"
 
 
 def resolve_video_path(video_path: Path) -> Path:
@@ -31,86 +32,111 @@ def resolve_video_path(video_path: Path) -> Path:
     return (project_root / video_path).resolve()
 
 
-def sample_frames(video_path: Path, num_frames: int = 32) -> list[Image.Image]:
+def upload_video(client: genai.Client, video_path: Path) -> types.File:
     """
-    Open a local video and return evenly spaced PIL images from a continuous
-    time window in the middle of the video.
+    Upload a local video file to Gemini and return the uploaded file object.
     """
-    capture = cv2.VideoCapture(str(video_path))
-
-    if not capture.isOpened():
-        raise ValueError(f"Could not open video: {video_path}")
-
-    # We read the video's frame rate and total frame count so we can estimate
-    # its duration and convert time windows into frame indices.
-    fps = capture.get(cv2.CAP_PROP_FPS)
-    total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-    if fps <= 0 or total_frames <= 0:
-        capture.release()
-        raise ValueError(f"Could not read video metadata from: {video_path}")
-
-    duration_seconds = total_frames / fps
-
-    # We use a middle window because dance recognition usually benefits from
-    # seeing a short continuous phrase instead of a few sparse frames spread
-    # across unrelated moments in the full video.
-    window_length_seconds = min(15.0, duration_seconds)
-
-    # If the video is longer than 15 seconds, center a 15-second window in the
-    # middle. If it is shorter, the window becomes the entire video.
-    middle_time_seconds = duration_seconds / 2
-    start_time_seconds = max(0.0, middle_time_seconds - (window_length_seconds / 2))
-    end_time_seconds = min(duration_seconds, start_time_seconds + window_length_seconds)
-
-    start_frame = int(start_time_seconds * fps)
-    end_frame = max(start_frame, int(end_time_seconds * fps) - 1)
-
-    # Choose evenly spaced frame indices across the selected continuous window.
-    # This keeps the samples temporally ordered while making the motion signal
-    # much denser than sampling a few frames across the full video.
-    frame_indices = np.linspace(start_frame, end_frame, num_frames, dtype=int)
-
-    frames: list[Image.Image] = []
-    for frame_index in frame_indices:
-        capture.set(cv2.CAP_PROP_POS_FRAMES, int(frame_index))
-        ok, frame = capture.read()
-
-        if not ok:
-            continue
-
-        # OpenCV gives us BGR pixels. PIL expects RGB, so we convert first.
-        frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        pil_image = Image.fromarray(frame_rgb)
-        frames.append(pil_image)
-
-    capture.release()
-
-    if not frames:
-        raise ValueError(f"No frames could be sampled from: {video_path}")
-
-    return frames
+    return client.files.upload(
+        file=video_path,
+        config={
+            "display_name": GEMINI_UPLOAD_DISPLAY_NAME,
+            "mime_type": "video/mp4",
+        },
+    )
 
 
-def pil_image_to_part(image: Image.Image) -> types.Part:
+def create_downsampled_video(video_path: Path, fps: float) -> Path:
     """
-    Convert a PIL image into a Gemini SDK image part.
+    Create a temporary MP4 with fewer video frames and the original audio track.
     """
-    buffer = io.BytesIO()
-    image.save(buffer, format="JPEG")
-    image_bytes = buffer.getvalue()
-    return types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg")
+    if fps <= 0:
+        raise ValueError("--fps must be greater than 0.")
+
+    temp_file = tempfile.NamedTemporaryFile(
+        prefix="dance_video_",
+        suffix=".mp4",
+        delete=False,
+    )
+    output_path = Path(temp_file.name)
+    temp_file.close()
+
+    command = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(video_path),
+        "-vf",
+        f"fps={fps:g}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-c:a",
+        "copy",
+        str(output_path),
+    ]
+
+    try:
+        subprocess.run(command, capture_output=True, text=True, check=True)
+    except FileNotFoundError as error:
+        output_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            "ffmpeg is required to process videos before upload. "
+            "Install ffmpeg and try again."
+        ) from error
+    except subprocess.CalledProcessError as error:
+        output_path.unlink(missing_ok=True)
+        details = error.stderr.strip() or error.stdout.strip()
+        message = "ffmpeg failed while processing the video. ffmpeg is required."
+        if details:
+            message = f"{message}\n\nffmpeg output:\n{details}"
+        raise RuntimeError(message) from error
+
+    return output_path
+
+
+def wait_for_uploaded_video(
+    client: genai.Client,
+    uploaded_video: types.File,
+    timeout_seconds: int = 300,
+    poll_seconds: int = 5,
+) -> types.File:
+    """
+    Wait until Gemini has finished processing the uploaded video.
+    """
+    if not uploaded_video.name:
+        raise ValueError("Gemini did not return a file name for the uploaded video.")
+
+    deadline = time.monotonic() + timeout_seconds
+    current_video = uploaded_video
+
+    while current_video.state == types.FileState.PROCESSING:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out waiting for Gemini to process: {uploaded_video.name}"
+            )
+
+        time.sleep(poll_seconds)
+        current_video = client.files.get(name=uploaded_video.name)
+
+    if current_video.state == types.FileState.FAILED:
+        raise ValueError(f"Gemini failed to process uploaded video: {uploaded_video.name}")
+
+    return current_video
 
 
 def build_prompt() -> str:
     """
-    Build the instruction we want to send alongside the sampled frames.
+    Build the instruction we want to send alongside the uploaded video.
     """
     return """
-You are analyzing a sequence of sampled frames from a dance class video. The frames are temporally ordered and all come from one continuous window of the same dance video. Multiple dancers may be visible, typically students learning a routine from an instructor. Your job is to describe the choreography itself, not the individual dancers' execution.
+You are analyzing a dance class video, including both the visual movement and the audio track. Multiple dancers may be visible, typically students learning a routine from an instructor. Your job is to describe the choreography itself, not the individual dancers' execution.
 
 Focus on what the movement IS, not whether it is performed well. If the dancers vary in skill, describe the choreography being attempted (usually the dominant pattern across the group or the most visible dancer leading).
 
-Output a single JSON object with the exact schema below. Fill every field. If a field truly does not apply or cannot be determined from the frames, write "unclear" — do not invent details.
+Output a single JSON object with the exact schema below. Fill every field. If a field truly does not apply or cannot be determined from the video and audio, write "unclear" — do not invent details.
 
 Use concrete movement vocabulary. Prefer specific terms like "jacking," "tutting," "pocketed groove," "muscular contraction," "whipping arm circles," "grounded bounce," "isolations," "sustained phrasing," "weight transfer," "staccato hits," "rolling shapes" over generic words like "energetic" or "smooth." When street-style foundation vocabulary is visible, name it directly (footwork, points, locks, pops, waves, glides, tuts, whips, etc.).
 
@@ -121,7 +147,7 @@ Schema:
 
   "texture": "1-2 sentences on the qualitative feel of the movement. Address whether it is sharp or smooth, dense or sparse, layered or single-focus, sustained or punctuated. Use vocabulary like 'staccato,' 'rolling,' 'crisp,' 'rubbery,' 'cutting,' 'flowing,' 'fragmented,' 'continuous.'",
 
-  "musicality": "1-2 sentences on the relationship to rhythm. Is the dancer hitting on counts, syncopating between them, riding the bassline with continuous bounce, or playing with off-beats? Does the movement sit in the pocket of the beat or float above it? Note any visible response to specific musical elements (kick, snare, melody, vocals).",
+  "musicality": "1-2 sentences on the relationship to the heard rhythm. Is the dancer hitting on counts, syncopating between them, riding the bassline with continuous bounce, or playing with off-beats? Does the movement sit in the pocket of the beat or float above it? Note any response to specific musical elements you can hear, such as kick, snare, melody, vocals, accents, breaks, or tempo changes.",
 
   "energy": "1-2 sentences on the energetic quality. Address whether the movement is grounded (low center of gravity, weight in the floor) or lifted (extended through the spine, reaching upward), contained or expansive in spatial range, low-effort or athletically committed.",
 
@@ -194,9 +220,9 @@ def save_description_json(video_path: Path, description_data: dict) -> Path:
     return output_path
 
 
-def describe_video(video_path: Path) -> str:
+def describe_video(video_path: Path, fps: float = 10) -> str:
     """
-    Sample frames from a video, send them to Gemini, and return the text response.
+    Downsample, upload a video, send it to Gemini, and return the text response.
     """
     load_dotenv()
 
@@ -204,16 +230,32 @@ def describe_video(video_path: Path) -> str:
     if not api_key or api_key == "PASTE_KEY_HERE":
         raise ValueError("Set GEMINI_API_KEY in .env before running this script.")
 
-    frames = sample_frames(video_path, num_frames=32)
-    image_parts = [pil_image_to_part(frame) for frame in frames]
     prompt = build_prompt()
+    processed_video_path = create_downsampled_video(video_path, fps)
 
-    # The modern SDK uses genai.Client and client.models.generate_content().
-    with genai.Client(api_key=api_key) as client:
-        response = client.models.generate_content(
-            model="gemini-2.5-pro", 
-            contents=[prompt, *image_parts],
-        )
+    try:
+        # The modern SDK uses genai.Client and client.models.generate_content().
+        with genai.Client(api_key=api_key) as client:
+            uploaded_video = upload_video(client, processed_video_path)
+
+            try:
+                uploaded_video = wait_for_uploaded_video(client, uploaded_video)
+                response = client.models.generate_content(
+                    model="gemini-2.5-pro",
+                    contents=[prompt, uploaded_video],
+                )
+            finally:
+                if uploaded_video.name:
+                    try:
+                        client.files.delete(name=uploaded_video.name)
+                    except Exception as cleanup_error:
+                        print(
+                            "Warning: could not delete uploaded Gemini file "
+                            f"{uploaded_video.name}: {cleanup_error}",
+                            file=sys.stderr,
+                        )
+    finally:
+        processed_video_path.unlink(missing_ok=True)
 
     return response.text or "No text was returned by Gemini."
 
@@ -225,7 +267,13 @@ def main():
     parser.add_argument(
         "video_path",
         type=Path,
-        help="Path to a local .mp4 or .mov file, for example: data/my_dance_video.mp4",
+        help="Path to a local .mp4 file, for example: data/my_dance_video.mp4",
+    )
+    parser.add_argument(
+        "--fps",
+        type=float,
+        default=10,
+        help="Frame rate for the temporary video uploaded to Gemini. Default: 10",
     )
     args = parser.parse_args()
 
@@ -235,10 +283,10 @@ def main():
         raise FileNotFoundError(f"Video not found: {video_path}")
 
     if video_path.suffix.lower() not in SUPPORTED_VIDEO_EXTENSIONS:
-        raise ValueError("This script currently expects a local .mp4 or .mov file.")
+        raise ValueError("This script currently expects a local .mp4 file.")
 
     print(f"\nAnalyzing video: {video_path}\n")
-    result = describe_video(video_path)
+    result = describe_video(video_path, fps=args.fps)
 
     print("=" * 80)
     print("GEMINI VIDEO DESCRIPTION")
