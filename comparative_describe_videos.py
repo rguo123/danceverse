@@ -16,11 +16,16 @@ from google import genai
 from google.genai import types
 
 from describe_video import (
+    clean_json_response,
     parse_gemini_json,
     upload_video,
     wait_for_uploaded_video,
 )
 
+
+PROMPT_TEMPLATES_DIR = Path(__file__).resolve().parent / "prompt_templates"
+COMPARATIVE_PROMPT_TEMPLATE_PATH = PROMPT_TEMPLATES_DIR / "comparative_prompt.txt"
+SYNTHESIS_PROMPT_TEMPLATE_PATH = PROMPT_TEMPLATES_DIR / "synthesis_prompt.txt"
 
 SINGLE_VIDEO_SCHEMA_FIELDS = [
     "body_emphasis",
@@ -29,7 +34,6 @@ SINGLE_VIDEO_SCHEMA_FIELDS = [
     "energy",
     "foundation_cues",
     "tempo_feel",
-    "composition",
     "freeform_description",
 ]
 
@@ -40,7 +44,6 @@ COMPARATIVE_SCHEMA_FIELDS = [
     "energy",
     "foundation_cues",
     "tempo_feel",
-    "composition",
     "salient_differences",
     "freeform_description",
 ]
@@ -222,6 +225,16 @@ def create_downsampled_video(video_path: Path, fps: float) -> Path:
     return output_path
 
 
+def read_prompt_template(path: Path) -> str:
+    """
+    Read a prompt template from disk.
+    """
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError as error:
+        raise FileNotFoundError(f"Prompt template not found: {path}") from error
+
+
 def build_comparative_prompt(num_videos: int) -> str:
     """
     Build a prompt for comparing either three or four uploaded videos.
@@ -231,111 +244,12 @@ def build_comparative_prompt(num_videos: int) -> str:
     key_list = ", ".join(video_keys)
     schema_shape = top_level_schema_shape(video_keys, COMPARATIVE_SCHEMA_FIELDS)
 
-    return f"""
-You are analyzing {count_word} different dance videos simultaneously. Multiple dancers may be visible, typically students learning from an instructor.
-
-The uploaded videos are provided in order: the first uploaded video is video_1, the second uploaded video is video_2, and so on.
-
-Your task is to describe the choreography itself, NOT the dancers' execution quality.
-
-Use BOTH the visual movement and the accompanying audio/music when available. Analyze not just static positions, but movement dynamics over time: timing, rebound, momentum flow, phrasing, rhythmic attack, coordination changes, acceleration/deceleration, and how the choreography interacts with the music.
-
-The key difference from ordinary captioning:
-You must analyze the videos COMPARATIVELY.
-
-Do not generate generic standalone descriptions that could apply equally well to all videos. Instead, use the presence of the other videos as context to identify the movement qualities that are MOST DISTINCTIVE about each choreography.
-
-Focus on:
-- what movement qualities dominate,
-- what feels especially characteristic,
-- what differentiates one choreography from the others,
-- and what a dancer would immediately notice as stylistically salient.
-
-Avoid generic filler language such as:
-- "energetic choreography"
-- "big arm movements"
-- "grounded bounce"
-- "dynamic movement"
-
-unless those qualities are genuinely distinctive relative to the other videos.
-
-Prefer concrete movement observations over abstract aesthetic labels.
-
-GOOD:
-- "continuous rebound through the torso with delayed timing behind the beat"
-- "tight angular arm pathways with abrupt directional stops"
-- "small intricate footwork layered under sustained upper-body phrasing"
-- "movement momentum recycles continuously rather than resetting between accents"
-- "wrist-led whipping arm circles alternating with held poses"
-
-BAD:
-- "groovy"
-- "sharp"
-- "flowy"
-- "powerful"
-- "expressive"
-
-Do not merely list many unrelated traits. Prioritize the dominant movement philosophy of each choreography.
-
-A description should NOT still make equal sense if attached to one of the other videos.
-
-If dancers vary in skill, describe the choreography being attempted (usually the dominant movement pattern across the group or the clearest leading dancer).
-
-Return ONLY a JSON object with keys {key_list}. Each video key should contain these fields:
-
-- body_emphasis
-- texture
-- musicality
-- energy
-- foundation_cues
-- tempo_feel
-- composition
-- salient_differences
-- freeform_description
-
-Field guidance:
-
-- body_emphasis:
-  1-2 sentences naming which body parts lead the movement and how coordination is distributed through the body. Emphasize what is most distinctive relative to the other videos.
-
-- texture:
-  1-2 sentences describing the qualitative movement texture relative to the other videos. Address whether the movement is fragmented, continuous, elastic, crisp, dense, sparse, layered, rolling, punctuated, suspended, rubbery, cutting, or flowing.
-
-- musicality:
-  1-2 sentences describing the relationship to rhythm and music. Note whether the choreography rides behind the beat, attacks counts directly, syncopates, sustains through phrases, responds to kicks/snares/melody/vocals, or maintains continuous groove.
-
-- energy:
-  1-2 sentences describing energetic organization. Address grounding vs lift, containment vs expansion, low-effort groove vs athletic attack, and how momentum moves through the body.
-
-- foundation_cues:
-  1-3 sentences identifying visible movement vocabulary or stylistic foundations. Name specific foundations directly when clearly present (house, hip hop, popping, locking, waacking, contemporary, jazz, ballet, etc.).
-
-  Do NOT identify waacking based solely on arm-heavy movement. Look specifically for:
-  - wrist-led whipping mechanics
-  - multiple arm rotations
-  - shoulder-driven whip initiation
-  - alternating runway/model-like poses
-  - disco-rooted presentational attitude
-
-  If choreography uses expressive arms without these mechanics, describe the arm movement directly instead of labeling it waacking.
-
-- tempo_feel:
-  1 sentence describing perceived movement speed and pacing independent of the music's actual BPM.
-
-- composition:
-  1 sentence describing formation structure and spatial organization.
-
-- salient_differences:
-  2-4 sentences explicitly describing what most distinguishes this choreography from the other videos in this comparison set. Mention other videos only as generic labels like "the other videos" or "the group," not by title or filename.
-
-- freeform_description:
-  2-3 vivid sentences describing the overall feel of the choreography in natural dancer-to-dancer language. Focus on the dominant stylistic impression rather than a checklist of features.
-
-Use this exact top-level shape:
-{schema_shape}
-
-Output ONLY the JSON object. Do not include any text before or after.
-""".strip()
+    template = read_prompt_template(COMPARATIVE_PROMPT_TEMPLATE_PATH)
+    return template.format(
+        count_word=count_word,
+        key_list=key_list,
+        schema_shape=schema_shape,
+    )
 
 
 def build_synthesis_prompt(
@@ -352,86 +266,11 @@ def build_synthesis_prompt(
     round1_json = json.dumps(round1_description, indent=2)
     round2_json = json.dumps(round2_description, indent=2)
 
-    return f"""
-You are given:
-- one dance video
-- and two prior comparative descriptions of that same video, each generated in a different comparison context.
-
-Your task is to produce a SINGLE standalone description of the target choreography.
-
-Use the comparison notes to identify what is genuinely salient, stable, and characteristic about this choreography, but treat the VIDEO itself as the primary source of truth.
-
-Do NOT mention the other videos or say phrases like:
-- "compared to"
-- "unlike the others"
-- "relative to the group"
-
-Only preserve traits that:
-- are clearly supported by the video itself,
-- and/or appear plausibly and consistently across the comparison notes.
-
-If the comparison notes conflict, prioritize:
-1. what is visually/audibly evident in the video,
-2. traits that recur across both descriptions,
-3. dominant movement characteristics over minor details.
-
-Do not average together many unrelated traits. Prioritize the dominant movement philosophy of the choreography.
-
-Avoid generic filler language such as:
-- "energetic choreography"
-- "dynamic movement"
-- "big arm movements"
-unless genuinely informative.
-
-Prefer concrete movement observations over abstract aesthetic labels.
-
-Return ONLY a JSON object using this schema:
-
-- body_emphasis
-- texture
-- musicality
-- energy
-- foundation_cues
-- tempo_feel
-- composition
-- salient_characteristics
-- freeform_description
-
-Field guidance:
-
-- body_emphasis:
-  1-2 sentences describing which body parts initiate and organize the movement.
-
-- texture:
-  1-2 sentences describing movement texture: fragmented, continuous, elastic, crisp, rolling, punctuated, layered, suspended, etc.
-
-- musicality:
-  1-2 sentences describing rhythmic relationship to the music and timing behavior.
-
-- energy:
-  1-2 sentences describing grounding vs lift, containment vs expansion, momentum flow, and attack quality.
-
-- foundation_cues:
-  1-3 sentences identifying visible movement vocabulary or stylistic foundations when clearly present.
-
-- tempo_feel:
-  1 sentence describing perceived movement pacing independent of BPM.
-
-- composition:
-  1 sentence describing formation and spatial organization.
-
-- salient_characteristics:
-  2-4 sentences describing the most characteristic and stylistically distinctive movement qualities of the choreography itself.
-
-- freeform_description:
-  2-3 vivid sentences describing the choreography in natural dancer-to-dancer language.
-
-Prior comparative description from round 1:
-{round1_json}
-
-Prior comparative description from round 2:
-{round2_json}
-""".strip()
+    template = read_prompt_template(SYNTHESIS_PROMPT_TEMPLATE_PATH)
+    return template.format(
+        round1_json=round1_json,
+        round2_json=round2_json,
+    )
 
 
 def write_json(path: Path, data: dict) -> None:
@@ -447,6 +286,27 @@ def read_json(path: Path) -> dict:
     Read a JSON file into a dictionary.
     """
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def parse_response_json(response_text: str, raw_response_path: Path) -> dict:
+    """
+    Parse Gemini JSON, saving raw and cleaned text when parsing fails.
+    """
+    try:
+        return parse_gemini_json(response_text)
+    except ValueError as error:
+        raw_response_path.parent.mkdir(parents=True, exist_ok=True)
+        raw_response_path.write_text(response_text, encoding="utf-8")
+
+        cleaned_path = raw_response_path.with_name(
+            f"{raw_response_path.stem}_cleaned{raw_response_path.suffix}"
+        )
+        cleaned_path.write_text(clean_json_response(response_text), encoding="utf-8")
+
+        raise ValueError(
+            "Gemini did not return valid JSON. Saved the raw response to "
+            f"{raw_response_path} and the cleaned response to {cleaned_path}."
+        ) from error
 
 
 def delete_uploaded_file(client: genai.Client, uploaded_file: types.File) -> None:
@@ -541,6 +401,7 @@ def run_comparative_group(
     group: list[Path],
     model: str,
     fps: float,
+    raw_response_path: Path,
 ) -> dict:
     """
     Upload one group and ask Gemini for comparative descriptions.
@@ -554,8 +415,9 @@ def run_comparative_group(
         response = client.models.generate_content(
             model=model,
             contents=[prompt, *uploaded_files],
+            config={"response_mime_type": "application/json"},
         )
-        return parse_gemini_json(response.text or "")
+        return parse_response_json(response.text or "", raw_response_path)
     finally:
         cleanup_uploads_and_temp_files(client, uploaded_files, processed_paths)
 
@@ -599,7 +461,8 @@ def run_round(
             f"PROCESS {round_name} group {group_index:03d}: "
             + ", ".join(video_ids[path] for path in group)
         )
-        result = run_comparative_group(client, group, model, fps)
+        raw_response_path = groups_dir / f"group_{group_index:03d}_raw_response.txt"
+        result = run_comparative_group(client, group, model, fps, raw_response_path)
         write_json(group_path, result)
         write_json(metadata_path, metadata)
         round_outputs.append((result, metadata))
@@ -629,6 +492,56 @@ def collect_video_descriptions(
     return descriptions_by_video
 
 
+def collect_group_lookup(
+    round_outputs: list[tuple[dict, dict]],
+) -> dict[str, str]:
+    """
+    Map each video_id to the group JSON path for one round.
+    """
+    group_lookup: dict[str, str] = {}
+
+    for _group_result, metadata in round_outputs:
+        group_path = (
+            Path(metadata["round"])
+            / "groups"
+            / f"group_{metadata['group_index']:03d}.json"
+        )
+
+        for video_info in metadata["videos"].values():
+            group_lookup[video_info["video_id"]] = str(group_path)
+
+    return group_lookup
+
+
+def build_master_index(
+    video_paths: list[Path],
+    video_ids: dict[Path, str],
+    videos_dir: Path,
+    output_dir: Path,
+    round1_outputs: list[tuple[dict, dict]],
+    round2_outputs: list[tuple[dict, dict]],
+) -> dict:
+    """
+    Build a compact index from video_id to source, groups, and final output.
+    """
+    round1_groups = collect_group_lookup(round1_outputs)
+    round2_groups = collect_group_lookup(round2_outputs)
+    final_dir = output_dir / "final"
+
+    index = {}
+    for video_path in video_paths:
+        video_id = video_ids[video_path]
+        final_path = final_dir / f"{video_id}.json"
+        index[video_id] = {
+            "filepath": str(video_path.relative_to(videos_dir)),
+            "round1_group": round1_groups[video_id],
+            "round2_group": round2_groups[video_id],
+            "final_description_path": str(final_path.relative_to(output_dir)),
+        }
+
+    return index
+
+
 def run_synthesis(
     client: genai.Client,
     video_path: Path,
@@ -637,6 +550,7 @@ def run_synthesis(
     round2_description: dict,
     model: str,
     fps: float,
+    raw_response_path: Path,
 ) -> dict:
     """
     Upload one video and synthesize a standalone description from both rounds.
@@ -650,8 +564,9 @@ def run_synthesis(
         response = client.models.generate_content(
             model=model,
             contents=[prompt, *uploaded_files],
+            config={"response_mime_type": "application/json"},
         )
-        return parse_gemini_json(response.text or "")
+        return parse_response_json(response.text or "", raw_response_path)
     finally:
         cleanup_uploads_and_temp_files(client, uploaded_files, processed_paths)
 
@@ -698,6 +613,7 @@ def run_final_synthesis(
             round2_description=round2_descriptions[0],
             model=model,
             fps=fps,
+            raw_response_path=final_dir / f"{video_id}_raw_response.txt",
         )
         write_json(final_path, result)
 
@@ -797,6 +713,18 @@ def main() -> None:
             fps=args.fps,
             overwrite=args.overwrite,
         )
+
+    index = build_master_index(
+        video_paths=video_paths,
+        video_ids=video_ids,
+        videos_dir=videos_dir,
+        output_dir=output_dir,
+        round1_outputs=round1_outputs,
+        round2_outputs=round2_outputs,
+    )
+    index_path = output_dir / "index.json"
+    write_json(index_path, index)
+    print(f"Wrote index: {index_path}")
 
     print("\nComparative pipeline complete.")
 

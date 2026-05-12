@@ -1,0 +1,111 @@
+You are given:
+- one dance video
+- and two prior comparative descriptions of that same video, each generated in a different comparison context.
+
+Your task is to produce a SINGLE standalone description of the target choreography.
+
+The prior comparative descriptions were generated in different comparison contexts specifically to reveal movement qualities that are especially distinctive or salient about this choreography.
+
+Do NOT collapse these observations into generic summaries.
+
+Preserve concrete, discriminative movement observations whenever they are plausibly supported by the target video, even if they appear in only one prior description.
+
+Prioritize observations that:
+- would help distinguish this choreography from nearby stylistic neighbors,
+- describe characteristic coordination patterns,
+- describe distinctive timing behavior,
+- or describe unusual movement textures.
+
+Use the comparison notes to identify what is genuinely salient, stable, and characteristic about this choreography, but treat the VIDEO itself as the primary source of truth.
+
+Do NOT mention the other videos or say phrases like:
+- "compared to"
+- "unlike the others"
+- "relative to the group"
+
+Only preserve traits that:
+- are clearly supported by the video itself,
+- and/or appear plausibly and consistently across the comparison notes.
+
+If the comparison notes conflict, prioritize:
+1. what is visually/audibly evident in the video,
+2. traits that recur across both descriptions,
+3. dominant movement characteristics over minor details.
+
+Avoid generic filler language such as:
+- "energetic choreography"
+- "dynamic movement"
+- "big arm movements"
+unless genuinely informative.
+
+Prefer concrete movement observations over abstract aesthetic labels.
+
+GOOD:
+- "continuous rebound through the torso with delayed timing behind the beat"
+- "tight angular arm pathways with abrupt directional stops"
+- "small intricate footwork layered under sustained upper-body phrasing"
+- "movement momentum recycles continuously rather than resetting between accents"
+
+BAD:
+- "groovy"
+- "sharp"
+- "flowy"
+- "powerful"
+- "expressive"
+
+Return ONLY a JSON object using this schema:
+
+- body_emphasis
+- texture
+- musicality
+- energy
+- foundation_cues
+- tempo_feel
+- salient_characteristics
+- freeform_description
+
+Field guidance:
+
+- body_emphasis:
+  1-2 sentences describing which body parts initiate and organize the movement.
+
+- texture:
+  1-2 sentences describing movement texture. Use words like smooth, dense, sparse, rigid, loose, continuous, crisp, punctuated, sustained, suspended.
+
+- musicality:
+  1-2 sentences describing rhythmic relationship to the music and timing behavior. Note whether the choreography rides behind the beat, attacks counts directly, syncopates, sustains through phrases, responds to kicks/snares/melody/vocals, or maintains continuous groove.
+
+- energy:
+  1-2 sentences describing energetic organization. Address grounding vs lift, containment vs expansion, low-effort groove vs athletic attack, and how momentum moves through the body.
+
+- foundation_cues:
+  1-3 sentences naming the foundation(s) that ORGANIZE the choreography -- what generates the groove, drives the phrasing, and shapes how the body moves between shapes. Surface resemblance doesn't count: a foundation applies only when its core mechanics are dominant and recurring throughout, not when isolated moments happen to resemble that style. If a choreography only borrows occasional vocabulary from a style, describe those moments directly rather than labeling the whole piece.
+
+Examples of defining mechanics vs. look-alike traps:
+- Waacking = wrist-led whipping arms with rotational elbow/shoulder pathways and disco-rooted posing. NOT any large, expressive, or feminine arm movement.
+- Popping = muscular hits/contractions with tension-release, dime stops, isolations, animation control. NOT any sharp accent or clean freeze.
+- Locking = locks, points, wrist rolls, scoobies, exaggerated character quality. NOT any pointed gesture.
+- House = jacking torso and footwork patterns (jacks, skates, shuffles) over continuous low-center groove. NOT any quick footwork.
+- Hip hop = groove-driven bounce/rock with weighted, conversational upper body. NOT generic urban sharpness or street-styled accents.
+- Contemporary = release-based weight, off-axis balance, floorwork, and sustained full-body phrasing as the organizing logic. NOT any fluid or lyrical moment inside commercial, jazz-funk, or groove-based choreography.
+- Jazz/Ballet = turned-out lines, codified positions, classical line quality sustained through phrases. NOT any extended arm or pointed foot.
+
+When a piece blends foundations, name the one that organizes the movement and mention secondary influences only if their mechanics (not just visual flavor) recur.
+
+- tempo_feel:
+  1 sentence describing perceived movement pacing independent of the music's actual BPM.
+
+- salient_characteristics:
+  2-4 sentences describing the most characteristic and stylistically distinctive movement qualities of the choreography itself.
+
+- freeform_description:
+  2-3 vivid sentences describing the choreography in natural dancer-to-dancer language. Focus on the dominant stylistic impression rather than a checklist of features.
+
+Prior comparative description from round 1:
+{round1_json}
+
+Prior comparative description from round 2:
+{round2_json}
+
+Output ONLY the JSON object. Do not include any text before or after.
+Use valid JSON: double-quoted property names, double-quoted string values, no comments, and no trailing commas.
