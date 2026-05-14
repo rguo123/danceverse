@@ -17,6 +17,7 @@ Prioritize observations that:
 - or describe unusual movement textures.
 
 Use the comparison notes to identify what is genuinely salient, stable, and characteristic about this choreography, but treat the VIDEO itself as the primary source of truth.
+If the prior descriptions contradict each other, return to the video itself to determine which observations reflect genuinely visible movement structure versus overinterpretation, weak inference, or fabricated stylistic categorization.
 
 Do NOT mention the other videos or say phrases like:
 - "compared to"
@@ -79,7 +80,7 @@ Field guidance:
   1-2 sentences describing energetic organization. Address grounding vs lift, containment vs expansion, low-effort groove vs athletic attack, and how momentum moves through the body.
 
 - foundation_cues:
-  1-3 sentences naming the foundation(s) that ORGANIZE the choreography -- what generates the groove, drives the phrasing, and shapes how the body moves between shapes. Surface resemblance doesn't count: a foundation applies only when its core mechanics are dominant and recurring throughout, not when isolated moments happen to resemble that style. If a choreography only borrows occasional vocabulary from a style, describe those moments directly rather than labeling the whole piece.
+  1-3 sentences identifying visible movement vocabulary or stylistic foundations. Name specific foundations directly when clearly present (house, hip hop, popping, locking, waacking, contemporary, jazz, ballet, etc.).  Only identify a choreography with a specific foundation when the associated movement mechanics are dominant, recurring, and structurally central to the choreography as a whole — not just isolated accents, brief references, or occasional borrowed vocabulary. If a choreography contains only occasional elements from a foundation, describe those moments directly without labeling the entire choreography as that style.
 
 Examples of defining mechanics vs. look-alike traps:
 - Waacking = wrist-led whipping arms with rotational elbow/shoulder pathways and disco-rooted posing. NOT any large, expressive, or feminine arm movement.

@@ -9,7 +9,9 @@ import random
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from typing import Callable, Optional, TypeVar
 
 from dotenv import load_dotenv
 from google import genai
@@ -26,6 +28,10 @@ from describe_video import (
 PROMPT_TEMPLATES_DIR = Path(__file__).resolve().parent / "prompt_templates"
 COMPARATIVE_PROMPT_TEMPLATE_PATH = PROMPT_TEMPLATES_DIR / "comparative_prompt.txt"
 SYNTHESIS_PROMPT_TEMPLATE_PATH = PROMPT_TEMPLATES_DIR / "synthesis_prompt.txt"
+TRANSIENT_API_ATTEMPTS = 3
+TRANSIENT_API_BACKOFF_SECONDS = 10
+
+T = TypeVar("T")
 
 SINGLE_VIDEO_SCHEMA_FIELDS = [
     "body_emphasis",
@@ -47,6 +53,59 @@ COMPARATIVE_SCHEMA_FIELDS = [
     "salient_differences",
     "freeform_description",
 ]
+
+
+def is_transient_api_error(error: Exception) -> bool:
+    """
+    Return true for API failures that are worth retrying at this script layer.
+    """
+    status_code = getattr(error, "status_code", None)
+    if status_code in {429, 500, 502, 503, 504}:
+        return True
+
+    text = str(error)
+    return any(
+        marker in text
+        for marker in [
+            "429",
+            "500 INTERNAL",
+            "502",
+            "503",
+            "504",
+            "Internal error encountered",
+        ]
+    )
+
+
+def retry_transient_api_call(label: str, operation: Callable[[], T]) -> T:
+    """
+    Retry transient Gemini API failures after the SDK has exhausted its own retry.
+    """
+    last_error: Optional[Exception] = None
+    for attempt in range(1, TRANSIENT_API_ATTEMPTS + 1):
+        try:
+            return operation()
+        except Exception as error:
+            if not is_transient_api_error(error):
+                raise
+
+            last_error = error
+            if attempt == TRANSIENT_API_ATTEMPTS:
+                break
+
+            sleep_seconds = TRANSIENT_API_BACKOFF_SECONDS * attempt
+            print(
+                f"Warning: transient Gemini error during {label} "
+                f"(attempt {attempt}/{TRANSIENT_API_ATTEMPTS}): {error}. "
+                f"Retrying in {sleep_seconds}s.",
+                file=sys.stderr,
+            )
+            time.sleep(sleep_seconds)
+
+    raise RuntimeError(
+        f"Gemini API failed during {label} after "
+        f"{TRANSIENT_API_ATTEMPTS} attempts."
+    ) from last_error
 
 
 def resolve_project_path(path: Path) -> Path:
@@ -309,6 +368,22 @@ def parse_response_json(response_text: str, raw_response_path: Path) -> dict:
         ) from error
 
 
+def read_recovered_response(raw_response_path: Path) -> Optional[dict]:
+    """
+    Read a cleaned raw response left by a previous failed parse, if it is valid JSON.
+    """
+    cleaned_path = raw_response_path.with_name(
+        f"{raw_response_path.stem}_cleaned{raw_response_path.suffix}"
+    )
+    if not cleaned_path.exists():
+        return None
+
+    try:
+        return parse_gemini_json(cleaned_path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+
+
 def delete_uploaded_file(client: genai.Client, uploaded_file: types.File) -> None:
     """
     Best-effort cleanup for Gemini Files API uploads.
@@ -342,8 +417,14 @@ def upload_processed_videos(
             processed_path = create_downsampled_video(video_path, fps)
             processed_paths.append(processed_path)
 
-            uploaded_file = upload_video(client, processed_path)
-            uploaded_file = wait_for_uploaded_video(client, uploaded_file)
+            uploaded_file = retry_transient_api_call(
+                f"uploading {video_path.name}",
+                lambda: upload_video(client, processed_path),
+            )
+            uploaded_file = retry_transient_api_call(
+                f"processing uploaded {video_path.name}",
+                lambda: wait_for_uploaded_video(client, uploaded_file),
+            )
             uploaded_files.append(uploaded_file)
     except Exception:
         for uploaded_file in uploaded_files:
@@ -412,10 +493,13 @@ def run_comparative_group(
     try:
         uploaded_files, processed_paths = upload_processed_videos(client, group, fps)
         prompt = build_comparative_prompt(len(group))
-        response = client.models.generate_content(
-            model=model,
-            contents=[prompt, *uploaded_files],
-            config={"response_mime_type": "application/json"},
+        response = retry_transient_api_call(
+            f"generating comparative group for {', '.join(path.name for path in group)}",
+            lambda: client.models.generate_content(
+                model=model,
+                contents=[prompt, *uploaded_files],
+                config={"response_mime_type": "application/json"},
+            ),
         )
         return parse_response_json(response.text or "", raw_response_path)
     finally:
@@ -448,6 +532,7 @@ def run_round(
     for group_index, group in enumerate(groups):
         group_path = groups_dir / f"group_{group_index:03d}.json"
         metadata_path = groups_dir / f"group_{group_index:03d}_metadata.json"
+        raw_response_path = groups_dir / f"group_{group_index:03d}_raw_response.txt"
         metadata = group_metadata(group, video_ids, videos_dir, round_name, group_index, seed)
 
         if group_path.exists() and not overwrite:
@@ -457,12 +542,30 @@ def run_round(
             round_outputs.append((read_json(group_path), read_json(metadata_path)))
             continue
 
+        if not overwrite:
+            recovered_result = read_recovered_response(raw_response_path)
+            if recovered_result is not None:
+                print(
+                    f"RECOVER {round_name} group {group_index:03d}: "
+                    f"{raw_response_path.with_name(raw_response_path.stem + '_cleaned' + raw_response_path.suffix)}"
+                )
+                write_json(group_path, recovered_result)
+                write_json(metadata_path, metadata)
+                round_outputs.append((recovered_result, metadata))
+                continue
+
         print(
             f"PROCESS {round_name} group {group_index:03d}: "
             + ", ".join(video_ids[path] for path in group)
         )
-        raw_response_path = groups_dir / f"group_{group_index:03d}_raw_response.txt"
-        result = run_comparative_group(client, group, model, fps, raw_response_path)
+        try:
+            result = run_comparative_group(client, group, model, fps, raw_response_path)
+        except Exception as error:
+            video_list = ", ".join(video_ids[path] for path in group)
+            raise RuntimeError(
+                f"Failed while processing {round_name} group {group_index:03d} "
+                f"({video_list})."
+            ) from error
         write_json(group_path, result)
         write_json(metadata_path, metadata)
         round_outputs.append((result, metadata))
@@ -561,10 +664,13 @@ def run_synthesis(
     try:
         uploaded_files, processed_paths = upload_processed_videos(client, [video_path], fps)
         prompt = build_synthesis_prompt(video_id, round1_description, round2_description)
-        response = client.models.generate_content(
-            model=model,
-            contents=[prompt, *uploaded_files],
-            config={"response_mime_type": "application/json"},
+        response = retry_transient_api_call(
+            f"generating final synthesis for {video_id}",
+            lambda: client.models.generate_content(
+                model=model,
+                contents=[prompt, *uploaded_files],
+                config={"response_mime_type": "application/json"},
+            ),
         )
         return parse_response_json(response.text or "", raw_response_path)
     finally:
