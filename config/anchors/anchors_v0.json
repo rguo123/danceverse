@@ -1,0 +1,109 @@
+{
+  "version": "v0",
+  "notes": "Anchor statements for Dance Verse slider axes. Each axis has 3-4 anchor variants meant to be embedded individually and averaged into a single centroid vector per axis. See `field_weights` for which video description fields each axis should score against.",
+  "axes": {
+    "style": {
+      "softmax_across_axis": true,
+      "field_weights": {
+        "foundation_cues": 0.5,
+        "salient_characteristics": 0.25,
+        "body_emphasis": 0.15,
+        "freeform_description": 0.1
+      },
+      "categories": {
+        "hip_hop": [
+          "Groove-driven bounce organized around a weighted down-pulse, with the chest and shoulders carrying a conversational rocking quality; vocabulary draws from toprock, party rocking, and bounce-and-rock patterns over a continuous ride with the beat.",
+          "Movement organized by a down-driven bounce in the knees and a chest rock that responds to the kick and snare; upper body stays loose and conversational, weight stays grounded, and accents emerge from the bounce rather than interrupting it.",
+          "Phrasing built around a sustained groove pulse with weighted articulation through the shoulders and chest; the body sits down into the beat and rides it, with rocks, bounces, and pendulum swings as the primary vocabulary.",
+          "Continuous bounce as the organizing pulse, with limbs gesturing conversationally above a grounded weight base; the body talks back to the music through small chest, shoulder, and head accents rather than through large directional changes."
+        ],
+        "house": [
+          "Continuous low-center groove organized by footwork patterns — jacks, skates, shuffles, the train — while the torso jacks vertically above; weight stays grounded and momentum recycles between steps rather than resetting.",
+          "Footwork-driven phrasing with the chest and ribs jacking in counterpoint to the legs over a sustained four-on-the-floor pulse; the body lifts and drops through a vertical pulse while the feet pattern continuously underneath.",
+          "Lower body generates continuous footwork while the upper body holds a jacking pulse — the chest opens and closes vertically to the kick; phrasing rides forward without hard accents, keeping the groove rolling between footwork sequences.",
+          "Movement organized around interlocking foot patterns and a jacking torso; the energy moves continuously through the body, with limbs gesturing freely above a grounded, footwork-anchored base."
+        ],
+        "popping": [
+          "Movement organized by muscular contractions that create hits on accent points, with tension-release through the arms, chest, and legs; dime stops and isolations punctuate the phrasing, and animation-style control shapes the transitions between hits.",
+          "Phrasing built around hits — sudden muscle contractions that freeze briefly before release — with isolation patterns moving through individual body parts; vocabulary can include tutting, waving, and robotic articulation layered between the hits.",
+          "Tension-release cycles drive the movement: the body pops into rigid contractions on accents and releases between them, with isolations passing through arms, chest, and head as discrete impulses rather than continuous flow.",
+          "Movement structured around discrete muscular hits with sharp deceleration into held shapes; isolations and dime stops are the primary articulation, and the body alternates between rigid contraction and brief release through each phrase."
+        ],
+        "waacking": [
+          "Wrist-led whipping arm pathways with rotational elbow and shoulder articulation, framing the body with disco-rooted posing on accents; arms travel in continuous circular and figure-eight trajectories before snapping into held poses.",
+          "Arms organize the choreography through rotational whipping patterns that originate at the wrist and travel through the elbow and shoulder; posing punctuates phrases with disco-rooted character and attitude held through the head and gaze.",
+          "Movement built around whipping arm trajectories that wrap and rotate around the body, finishing in posed shapes; the upper body and arms dominate, with the legs providing a continuous walking or stepping base underneath.",
+          "Rotational arm patterns drive the phrasing — wrists lead, elbows and shoulders unfold the rotation — and the body punctuates with disco-era poses; gaze, attitude, and character work are integral to the timing of the poses."
+        ],
+        "locking": [
+          "Movement organized around locks — sudden freezes into held shapes — connected by points, wrist rolls, and scoobies; vocabulary is exaggerated and character-driven, with stop-and-go timing as the structural backbone.",
+          "Stop-and-go phrasing built around abrupt locks into clean held shapes, with pointing gestures, twirling wrist rolls, and scoobies as transitional vocabulary; the character quality is theatrical and funk-rooted.",
+          "Phrasing built around the freeze: the body travels through funk-rooted vocabulary and snaps to a complete stop on accents, holding briefly before releasing into the next pattern; points, wrist rolls, and exaggerated facial character punctuate transitions.",
+          "Movement organized by sudden locks alternating with travelling funk vocabulary; the body decelerates abruptly into held shapes, and gestural elements like points and scoobies fill the connecting space between freezes."
+        ]
+      }
+    },
+    "quality": {
+      "softmax_across_axis": false,
+      "field_weights": {
+        "intricate": {
+          "texture": 0.45,
+          "body_emphasis": 0.3,
+          "salient_characteristics": 0.25
+        },
+        "sharp": {
+          "texture": 0.45,
+          "musicality": 0.3,
+          "energy": 0.25
+        },
+        "flowy": {
+          "texture": 0.45,
+          "energy": 0.3,
+          "tempo_feel": 0.25
+        },
+        "groovy": {
+          "musicality": 0.4,
+          "energy": 0.3,
+          "tempo_feel": 0.3
+        },
+        "power": {
+          "energy": 0.45,
+          "body_emphasis": 0.3,
+          "salient_characteristics": 0.25
+        }
+      },
+      "categories": {
+        "intricate": [
+          "Dense small-scale movement with layered articulation through wrists, fingers, and other small joints; phrasing carries rapid texture changes and micro-isolations stacked beneath larger body shapes.",
+          "Multiple body parts articulating simultaneously at different scales — small finger and wrist details layered under chest, shoulder, and head accents — with rapid filler details packed between larger movement counts.",
+          "Movement texture is dense and detailed, with many small articulations per beat; the body carries fine-grained motion through small joints while larger pathways unfold underneath.",
+          "Phrasing built from many small, rapid movement events rather than fewer large ones; the eye is drawn to layered detail through hands, head, and small isolations rather than to traveling shapes."
+        ],
+        "sharp": [
+          "Punctuated movement with abrupt directional stops; accents land with crisp deceleration and the body holds momentarily before releasing into the next pathway.",
+          "Angular arm and body trajectories that terminate cleanly on counts, with short freezes that read as stops rather than as continuous flow; movement attacks counts directly rather than riding behind them.",
+          "Movement texture dominated by hard arrivals — limbs decelerate quickly into precise shapes, accents read as count-attacking, and momentum is interrupted rather than recycled between movements.",
+          "Phrasing built around abrupt accents: the body strikes shapes with clean stops, holds briefly, then releases; pathways are angular and directional changes happen on the count rather than between counts."
+        ],
+        "flowy": [
+          "Continuous momentum through the body without hard stops; weight transfers and pathways connect into one another, and phrasing sustains through phrases rather than punctuating individual counts.",
+          "Movement texture is continuous and uninterrupted, with momentum recycling between shapes; the body moves through curved, swelling pathways rather than angular ones, and accents emerge as crests in the flow rather than as stops.",
+          "Phrasing built around sustained, release-based movement with weight passing fluidly through the body; transitions are seamless, pathways curve, and the choreography carries forward rather than resetting on counts.",
+          "Continuous full-body phrasing where momentum travels uninterrupted through the limbs and torso; movement reads as sustained and connected, with curves and spirals rather than angular pathways."
+        ],
+        "groovy": [
+          "Weighted bounce sitting in the pocket of the music, with the body conversing with the kick and snare; momentum rides slightly behind the beat and recycles continuously rather than resetting on accents.",
+          "Movement organized around a continuous pulse that the body sits down into; chest, shoulders, and knees carry a conversational rhythm with the music, and accents emerge from the groove rather than interrupting it.",
+          "Sustained low-center pulse with weighted articulation through the chest and shoulders; the body rides the music's pocket, with small chest accents and head nods reading as conversation rather than as choreographic stops.",
+          "Phrasing carried by a continuous weighted bounce, with the body talking back to the beat through small accents in the chest, head, and shoulders; the groove is the organizing logic rather than count-attacking."
+        ],
+        "power": [
+          "Athletic full-body commitment with momentum driving large pathways through space; force generates from the center and projects outward through extended limbs, with weighted attack on accents.",
+          "Movement organized by force generation: the body commits fully into each shape, pathways extend through full range, and accents land with weighted impact rather than crisp deceleration.",
+          "Large-amplitude movement with full-body engagement; phrasing emphasizes athletic attack, expansion through space, and projected force rather than containment or subtle articulation.",
+          "Phrasing built around weighted impact and full-body extension; momentum builds and discharges through large pathways, and accents land with athletic commitment that travels through the whole body."
+        ]
+      }
+    }
+  }
+}

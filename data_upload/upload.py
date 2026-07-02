@@ -16,49 +16,13 @@ See README.md for full usage and customization.
 import argparse
 import json
 import mimetypes
-import os
 import sys
 from pathlib import Path
 
-import boto3
-from botocore.config import Config
 from botocore.exceptions import ClientError, EndpointConnectionError
-from dotenv import load_dotenv
 from tqdm import tqdm
 
-
-# ----- Configuration (edit here to change defaults) -----
-BUCKET = "danceverse"
-ENDPOINT = "https://d735336e9f60aabc9871e1752beab990.r2.cloudflarestorage.com"
-PREFIX = "videos/"  # Folder inside the bucket. Keep the trailing slash.
-VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
-# --------------------------------------------------------
-
-
-def get_client():
-    """Build an S3 client configured for Cloudflare R2."""
-    load_dotenv()
-
-    access_key = os.getenv("R2_ACCESS_KEY_ID")
-    secret_key = os.getenv("R2_SECRET_ACCESS_KEY")
-
-    if not access_key or not secret_key:
-        sys.exit(
-            "ERROR: Missing credentials.\n"
-            "  Create a .env file in this folder with:\n"
-            "      R2_ACCESS_KEY_ID=your_key_here\n"
-            "      R2_SECRET_ACCESS_KEY=your_secret_here\n"
-            "  See .env.example for the format."
-        )
-
-    return boto3.client(
-        "s3",
-        endpoint_url=ENDPOINT,
-        aws_access_key_id=access_key,
-        aws_secret_access_key=secret_key,
-        region_name="auto",  # R2 ignores this but boto3 requires it
-        config=Config(signature_version="s3v4"),
-    )
+from r2_utils import BUCKET, PREFIX, VIDEO_EXTENSIONS, get_client, handle_r2_error
 
 
 def find_sidecar_metadata(video_path: Path):
@@ -219,18 +183,12 @@ Examples:
     for video in videos:
         try:
             upload_video(client, video, metadata_path, args.overwrite)
-        except EndpointConnectionError:
-            sys.exit(
-                "\nERROR: Could not reach R2. Check your internet connection "
-                "and that the endpoint in upload.py is correct."
-            )
+        except EndpointConnectionError as e:
+            handle_r2_error(e, action="upload to R2")
         except ClientError as e:
             code = e.response["Error"]["Code"]
             if code in ("InvalidAccessKeyId", "SignatureDoesNotMatch", "AccessDenied"):
-                sys.exit(
-                    f"\nERROR: Authentication failed ({code}).\n"
-                    "  Check R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY in your .env file."
-                )
+                handle_r2_error(e, action="upload to R2")
             msg = e.response["Error"].get("Message", "")
             print(f"  x  Failed: {video.name} — {code}: {msg}")
             failed.append(video)

@@ -208,3 +208,8 @@ __marimo__/
 
 # Project data
 data/
+data_upload/compressed/
+obsolete/
+
+# macOS
+.DS_Store

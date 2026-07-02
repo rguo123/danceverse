@@ -1,9 +1,11 @@
 # DanceVerse R2 Uploader
 
-Two small Python scripts:
+Small Python scripts for moving DanceVerse videos in and out of Cloudflare R2:
 
 - `compress.py` — shrink raw dance videos to a research-friendly size before upload.
 - `upload.py` — push videos (and optional JSON metadata) to the `danceverse` Cloudflare R2 bucket, under `videos/`.
+- `list_bucket.py` — show what is already in `videos/`, including files uploaded by collaborators.
+- `sync_from_r2.py` — download bucket videos that are missing from your local `data/videos/` folder.
 
 The typical flow is **compress, then upload**.
 
@@ -95,6 +97,36 @@ python upload.py path/to/my_dance.mp4 --overwrite
 python upload.py --help
 ```
 
+### See what is already in R2
+
+To list everything currently stored under `videos/` in the bucket:
+
+```
+python list_bucket.py
+```
+
+This prints the filename, size, and last modified date, sorted alphabetically. It uses the same `.env` credentials and R2 config as `upload.py`.
+
+### Download missing videos from R2
+
+To download bucket videos that are not already on your machine:
+
+```
+python sync_from_r2.py
+```
+
+By default this checks and downloads into:
+
+```
+../data/videos/
+```
+
+Existing local files are skipped, so re-running is safe. To choose a different local folder:
+
+```
+python sync_from_r2.py --output path/to/local_videos/
+```
+
 ---
 
 ## Metadata format
@@ -153,7 +185,7 @@ The script will log the failure, keep going, and list failed files at the end. J
 
 ## Customization
 
-The config knobs are at the top of `upload.py`:
+The shared R2 config knobs are in `r2_utils.py`:
 
 ```python
 BUCKET = "danceverse"
@@ -174,8 +206,11 @@ This folder should contain:
 
 ```
 upload.py            # uploads videos to R2
+list_bucket.py       # lists files currently in R2
+sync_from_r2.py      # downloads missing videos from R2
+r2_utils.py          # shared R2 config/client helpers
 compress.py          # shrinks videos before upload (optional but recommended)
-requirements.txt     # Python dependencies (for upload.py)
+requirements.txt     # Python dependencies (for R2 scripts)
 .env.example         # credentials template
 .env                 # your real credentials (you create this — don't share it)
 README.md            # this file

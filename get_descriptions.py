@@ -1,4 +1,4 @@
-"""Create comparative Danceverse video descriptions with Gemini."""
+"""Get Danceverse video descriptions by comparing groups, then synthesizing final descriptions."""
 
 from __future__ import annotations
 
@@ -17,33 +17,18 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from describe_video import (
-    clean_json_response,
-    parse_gemini_json,
-    upload_video,
-    wait_for_uploaded_video,
-)
 
-
-PROMPT_TEMPLATES_DIR = Path(__file__).resolve().parent / "prompt_templates"
-COMPARATIVE_PROMPT_TEMPLATE_PATH = PROMPT_TEMPLATES_DIR / "comparative_prompt.txt"
-SYNTHESIS_PROMPT_TEMPLATE_PATH = PROMPT_TEMPLATES_DIR / "synthesis_prompt.txt"
+PROMPTS_DIR = Path(__file__).resolve().parent / "config" / "prompts"
+COMPARISON_PROMPT_TEMPLATE_PATH = PROMPTS_DIR / "comparison.txt"
+SYNTHESIS_PROMPT_TEMPLATE_PATH = PROMPTS_DIR / "synthesis.txt"
+GEMINI_UPLOAD_DISPLAY_NAME = "dance_video.mp4"
 TRANSIENT_API_ATTEMPTS = 3
 TRANSIENT_API_BACKOFF_SECONDS = 10
+GEMINI_REQUEST_TIMEOUT_MS = 120_000
 
 T = TypeVar("T")
 
-SINGLE_VIDEO_SCHEMA_FIELDS = [
-    "body_emphasis",
-    "texture",
-    "musicality",
-    "energy",
-    "foundation_cues",
-    "tempo_feel",
-    "freeform_description",
-]
-
-COMPARATIVE_SCHEMA_FIELDS = [
+COMPARISON_SCHEMA_FIELDS = [
     "body_emphasis",
     "texture",
     "musicality",
@@ -73,8 +58,21 @@ def is_transient_api_error(error: Exception) -> bool:
             "503",
             "504",
             "Internal error encountered",
+            "ReadTimeout",
+            "timed out",
+            "timeout",
         ]
     )
+
+
+def json_generation_config() -> dict:
+    """
+    Return common Gemini options for JSON responses.
+    """
+    return {
+        "response_mime_type": "application/json",
+        "http_options": {"timeout": GEMINI_REQUEST_TIMEOUT_MS},
+    }
 
 
 def retry_transient_api_call(label: str, operation: Callable[[], T]) -> T:
@@ -172,7 +170,7 @@ def partition_videos(
 
     total_videos = len(shuffled)
     if total_videos < 3:
-        raise ValueError("At least 3 videos are required for comparative groups.")
+        raise ValueError("At least 3 videos are required for comparison groups.")
 
     remainder = total_videos % 3
     if remainder == 0:
@@ -199,7 +197,7 @@ def partition_videos(
 
 def pretty_video_count(num_videos: int) -> str:
     """
-    Return the word Gemini should see in the comparative prompt.
+    Return the word Gemini should see in the comparison prompt.
     """
     if num_videos == 3:
         return "THREE"
@@ -284,6 +282,49 @@ def create_downsampled_video(video_path: Path, fps: float) -> Path:
     return output_path
 
 
+def upload_video(client: genai.Client, video_path: Path) -> types.File:
+    """
+    Upload a local video file to Gemini and return the uploaded file object.
+    """
+    return client.files.upload(
+        file=video_path,
+        config={
+            "display_name": GEMINI_UPLOAD_DISPLAY_NAME,
+            "mime_type": "video/mp4",
+        },
+    )
+
+
+def wait_for_uploaded_video(
+    client: genai.Client,
+    uploaded_video: types.File,
+    timeout_seconds: int = 300,
+    poll_seconds: int = 5,
+) -> types.File:
+    """
+    Wait until Gemini has finished processing the uploaded video.
+    """
+    if not uploaded_video.name:
+        raise ValueError("Gemini did not return a file name for the uploaded video.")
+
+    deadline = time.monotonic() + timeout_seconds
+    current_video = uploaded_video
+
+    while current_video.state == types.FileState.PROCESSING:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"Timed out waiting for Gemini to process: {uploaded_video.name}"
+            )
+
+        time.sleep(poll_seconds)
+        current_video = client.files.get(name=uploaded_video.name)
+
+    if current_video.state == types.FileState.FAILED:
+        raise ValueError(f"Gemini failed to process uploaded video: {uploaded_video.name}")
+
+    return current_video
+
+
 def read_prompt_template(path: Path) -> str:
     """
     Read a prompt template from disk.
@@ -294,16 +335,16 @@ def read_prompt_template(path: Path) -> str:
         raise FileNotFoundError(f"Prompt template not found: {path}") from error
 
 
-def build_comparative_prompt(num_videos: int) -> str:
+def build_comparison_prompt(num_videos: int) -> str:
     """
     Build a prompt for comparing either three or four uploaded videos.
     """
     count_word = pretty_video_count(num_videos)
     video_keys = [f"video_{index}" for index in range(1, num_videos + 1)]
     key_list = ", ".join(video_keys)
-    schema_shape = top_level_schema_shape(video_keys, COMPARATIVE_SCHEMA_FIELDS)
+    schema_shape = top_level_schema_shape(video_keys, COMPARISON_SCHEMA_FIELDS)
 
-    template = read_prompt_template(COMPARATIVE_PROMPT_TEMPLATE_PATH)
+    template = read_prompt_template(COMPARISON_PROMPT_TEMPLATE_PATH)
     return template.format(
         count_word=count_word,
         key_list=key_list,
@@ -345,6 +386,38 @@ def read_json(path: Path) -> dict:
     Read a JSON file into a dictionary.
     """
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def clean_json_response(response_text: str) -> str:
+    """
+    Remove Markdown code fences so model output can be parsed as JSON.
+    """
+    cleaned = response_text.strip()
+
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        lines = lines[1:]
+
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+
+        cleaned = "\n".join(lines).strip()
+
+    return cleaned
+
+
+def parse_gemini_json(response_text: str) -> dict:
+    """
+    Clean the model output and parse it into a Python dictionary.
+    """
+    cleaned_text = clean_json_response(response_text)
+
+    try:
+        return json.loads(cleaned_text)
+    except json.JSONDecodeError as error:
+        raise ValueError(
+            "Gemini did not return valid JSON that could be parsed."
+        ) from error
 
 
 def parse_response_json(response_text: str, raw_response_path: Path) -> dict:
@@ -451,7 +524,7 @@ def cleanup_uploads_and_temp_files(
         processed_path.unlink(missing_ok=True)
 
 
-def group_metadata(
+def group_context(
     group: list[Path],
     video_ids: dict[Path, str],
     videos_dir: Path,
@@ -460,11 +533,11 @@ def group_metadata(
     seed: int,
 ) -> dict:
     """
-    Build stable metadata mapping video_1/video_2/etc. to local video identity.
+    Build stable metadata for one comparison group.
     """
-    mapping = {}
+    videos = {}
     for index, video_path in enumerate(group, start=1):
-        mapping[f"video_{index}"] = {
+        videos[f"video_{index}"] = {
             "video_id": video_ids[video_path],
             "filepath": str(video_path.relative_to(videos_dir)),
         }
@@ -473,11 +546,53 @@ def group_metadata(
         "round": round_name,
         "group_index": group_index,
         "seed": seed,
-        "videos": mapping,
+        "videos": videos,
     }
 
 
-def run_comparative_group(
+def round_suffix(round_name: str) -> str:
+    """
+    Return the compact filename suffix for a comparison round.
+    """
+    if round_name.startswith("round"):
+        return f"r{round_name.removeprefix('round')}"
+    return round_name
+
+
+def round_description_path(round_dir: Path, video_id: str, round_name: str) -> Path:
+    """
+    Return the per-video comparison description path for a round.
+    """
+    return round_dir / f"{video_id}.{round_suffix(round_name)}.json"
+
+
+def write_round_descriptions(
+    round_dir: Path,
+    round_name: str,
+    group_result: dict,
+    context: dict,
+) -> dict[str, dict]:
+    """
+    Split one group response into per-video round description JSON files.
+    """
+    descriptions_by_video = {}
+
+    for video_key, video_info in context["videos"].items():
+        if video_key not in group_result:
+            raise ValueError(
+                f"Missing {video_key} in {round_name} group "
+                f"{context['group_index']:03d} result."
+            )
+
+        video_id = video_info["video_id"]
+        description = group_result[video_key]
+        write_json(round_description_path(round_dir, video_id, round_name), description)
+        descriptions_by_video[video_id] = description
+
+    return descriptions_by_video
+
+
+def run_comparison_group(
     client: genai.Client,
     group: list[Path],
     model: str,
@@ -485,20 +600,20 @@ def run_comparative_group(
     raw_response_path: Path,
 ) -> dict:
     """
-    Upload one group and ask Gemini for comparative descriptions.
+    Upload one group and ask Gemini for comparison descriptions.
     """
     uploaded_files: list[types.File] = []
     processed_paths: list[Path] = []
 
     try:
         uploaded_files, processed_paths = upload_processed_videos(client, group, fps)
-        prompt = build_comparative_prompt(len(group))
+        prompt = build_comparison_prompt(len(group))
         response = retry_transient_api_call(
-            f"generating comparative group for {', '.join(path.name for path in group)}",
+            f"generating comparison group for {', '.join(path.name for path in group)}",
             lambda: client.models.generate_content(
                 model=model,
                 contents=[prompt, *uploaded_files],
-                config={"response_mime_type": "application/json"},
+                config=json_generation_config(),
             ),
         )
         return parse_response_json(response.text or "", raw_response_path)
@@ -518,28 +633,34 @@ def run_round(
     fps: float,
     model: str,
     overwrite: bool,
-) -> list[tuple[dict, dict]]:
+) -> dict[str, dict]:
     """
-    Run one comparative-description round and return result/metadata pairs.
+    Run one comparison-description round and return descriptions by video_id.
     """
     groups = partition_videos(video_paths, group_size, seed)
-    groups_dir = output_dir / round_name / "groups"
-    groups_dir.mkdir(parents=True, exist_ok=True)
+    round_dir = output_dir / round_name
+    round_dir.mkdir(parents=True, exist_ok=True)
 
-    round_outputs: list[tuple[dict, dict]] = []
+    descriptions_by_video: dict[str, dict] = {}
+    group_contexts: list[dict] = []
     print(f"\n{round_name}: {len(groups)} groups with seed {seed}")
 
     for group_index, group in enumerate(groups):
-        group_path = groups_dir / f"group_{group_index:03d}.json"
-        metadata_path = groups_dir / f"group_{group_index:03d}_metadata.json"
-        raw_response_path = groups_dir / f"group_{group_index:03d}_raw_response.txt"
-        metadata = group_metadata(group, video_ids, videos_dir, round_name, group_index, seed)
+        raw_response_path = round_dir / f"group_{group_index:03d}_raw_response.txt"
+        context = group_context(group, video_ids, videos_dir, round_name, group_index, seed)
+        group_contexts.append(context)
 
-        if group_path.exists() and not overwrite:
-            print(f"SKIP {round_name} group {group_index:03d}: {group_path}")
-            if not metadata_path.exists():
-                write_json(metadata_path, metadata)
-            round_outputs.append((read_json(group_path), read_json(metadata_path)))
+        existing_paths = [
+            round_description_path(round_dir, video_info["video_id"], round_name)
+            for video_info in context["videos"].values()
+        ]
+        if all(path.exists() for path in existing_paths) and not overwrite:
+            print(f"SKIP {round_name} group {group_index:03d}: per-video files exist")
+            for video_info in context["videos"].values():
+                video_id = video_info["video_id"]
+                descriptions_by_video[video_id] = read_json(
+                    round_description_path(round_dir, video_id, round_name)
+                )
             continue
 
         if not overwrite:
@@ -549,9 +670,14 @@ def run_round(
                     f"RECOVER {round_name} group {group_index:03d}: "
                     f"{raw_response_path.with_name(raw_response_path.stem + '_cleaned' + raw_response_path.suffix)}"
                 )
-                write_json(group_path, recovered_result)
-                write_json(metadata_path, metadata)
-                round_outputs.append((recovered_result, metadata))
+                descriptions_by_video.update(
+                    write_round_descriptions(
+                        round_dir,
+                        round_name,
+                        recovered_result,
+                        context,
+                    )
+                )
                 continue
 
         print(
@@ -559,61 +685,26 @@ def run_round(
             + ", ".join(video_ids[path] for path in group)
         )
         try:
-            result = run_comparative_group(client, group, model, fps, raw_response_path)
+            result = run_comparison_group(client, group, model, fps, raw_response_path)
         except Exception as error:
             video_list = ", ".join(video_ids[path] for path in group)
             raise RuntimeError(
                 f"Failed while processing {round_name} group {group_index:03d} "
                 f"({video_list})."
             ) from error
-        write_json(group_path, result)
-        write_json(metadata_path, metadata)
-        round_outputs.append((result, metadata))
+        descriptions_by_video.update(
+            write_round_descriptions(round_dir, round_name, result, context)
+        )
 
-    return round_outputs
-
-
-def collect_video_descriptions(
-    round_outputs: list[tuple[dict, dict]],
-) -> dict[str, list[dict]]:
-    """
-    Collect each video's comparative descriptions across round outputs.
-    """
-    descriptions_by_video: dict[str, list[dict]] = {}
-
-    for group_result, metadata in round_outputs:
-        for video_key, video_info in metadata["videos"].items():
-            video_id = video_info["video_id"]
-            if video_key not in group_result:
-                raise ValueError(
-                    f"Missing {video_key} in {metadata['round']} group "
-                    f"{metadata['group_index']:03d} result."
-                )
-
-            descriptions_by_video.setdefault(video_id, []).append(group_result[video_key])
-
+    write_json(round_dir / "_groups.json", {"round": round_name, "groups": group_contexts})
     return descriptions_by_video
 
 
-def collect_group_lookup(
-    round_outputs: list[tuple[dict, dict]],
-) -> dict[str, str]:
+def final_structured_description_path(final_structured_dir: Path, video_id: str) -> Path:
     """
-    Map each video_id to the group JSON path for one round.
+    Return the final structured description path for a video.
     """
-    group_lookup: dict[str, str] = {}
-
-    for _group_result, metadata in round_outputs:
-        group_path = (
-            Path(metadata["round"])
-            / "groups"
-            / f"group_{metadata['group_index']:03d}.json"
-        )
-
-        for video_info in metadata["videos"].values():
-            group_lookup[video_info["video_id"]] = str(group_path)
-
-    return group_lookup
+    return final_structured_dir / f"{video_id}.description.json"
 
 
 def build_master_index(
@@ -621,25 +712,36 @@ def build_master_index(
     video_ids: dict[Path, str],
     videos_dir: Path,
     output_dir: Path,
-    round1_outputs: list[tuple[dict, dict]],
-    round2_outputs: list[tuple[dict, dict]],
 ) -> dict:
     """
-    Build a compact index from video_id to source, groups, and final output.
+    Build a compact index from video_id to source and output artifacts.
     """
-    round1_groups = collect_group_lookup(round1_outputs)
-    round2_groups = collect_group_lookup(round2_outputs)
-    final_dir = output_dir / "final"
+    round1_dir = output_dir / "round1"
+    round2_dir = output_dir / "round2"
+    final_structured_dir = output_dir / "final_structured"
 
     index = {}
     for video_path in video_paths:
         video_id = video_ids[video_path]
-        final_path = final_dir / f"{video_id}.json"
+        final_structured_path = final_structured_description_path(
+            final_structured_dir,
+            video_id,
+        )
         index[video_id] = {
             "filepath": str(video_path.relative_to(videos_dir)),
-            "round1_group": round1_groups[video_id],
-            "round2_group": round2_groups[video_id],
-            "final_description_path": str(final_path.relative_to(output_dir)),
+            "round1_description_path": str(
+                round_description_path(round1_dir, video_id, "round1").relative_to(
+                    output_dir
+                )
+            ),
+            "round2_description_path": str(
+                round_description_path(round2_dir, video_id, "round2").relative_to(
+                    output_dir
+                )
+            ),
+            "final_structured_description_path": str(
+                final_structured_path.relative_to(output_dir)
+            ),
         }
 
     return index
@@ -669,7 +771,7 @@ def run_synthesis(
             lambda: client.models.generate_content(
                 model=model,
                 contents=[prompt, *uploaded_files],
-                config={"response_mime_type": "application/json"},
+                config=json_generation_config(),
             ),
         )
         return parse_response_json(response.text or "", raw_response_path)
@@ -682,8 +784,8 @@ def run_final_synthesis(
     video_paths: list[Path],
     video_ids: dict[Path, str],
     output_dir: Path,
-    round1_by_video: dict[str, list[dict]],
-    round2_by_video: dict[str, list[dict]],
+    round1_by_video: dict[str, dict],
+    round2_by_video: dict[str, dict],
     model: str,
     fps: float,
     overwrite: bool,
@@ -691,51 +793,54 @@ def run_final_synthesis(
     """
     Create final standalone per-video JSON files.
     """
-    final_dir = output_dir / "final"
-    final_dir.mkdir(parents=True, exist_ok=True)
+    final_structured_dir = output_dir / "final_structured"
+    final_structured_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"\nfinal: {len(video_paths)} videos")
+    print(f"\nfinal_structured: {len(video_paths)} videos")
     for video_path in video_paths:
         video_id = video_ids[video_path]
-        final_path = final_dir / f"{video_id}.json"
+        final_path = final_structured_description_path(final_structured_dir, video_id)
 
         if final_path.exists() and not overwrite:
-            print(f"SKIP final {video_id}: {final_path}")
+            print(f"SKIP final_structured {video_id}: {final_path}")
             continue
 
-        round1_descriptions = round1_by_video.get(video_id, [])
-        round2_descriptions = round2_by_video.get(video_id, [])
-        if len(round1_descriptions) != 1 or len(round2_descriptions) != 1:
+        round1_description = round1_by_video.get(video_id)
+        round2_description = round2_by_video.get(video_id)
+        if round1_description is None or round2_description is None:
             raise ValueError(
                 f"Expected exactly one round 1 and one round 2 description for {video_id}."
             )
 
-        print(f"PROCESS final {video_id}")
+        print(f"PROCESS final_structured {video_id}")
         result = run_synthesis(
             client=client,
             video_path=video_path,
             video_id=video_id,
-            round1_description=round1_descriptions[0],
-            round2_description=round2_descriptions[0],
+            round1_description=round1_description,
+            round2_description=round2_description,
             model=model,
             fps=fps,
-            raw_response_path=final_dir / f"{video_id}_raw_response.txt",
+            raw_response_path=final_structured_dir / f"{video_id}_raw_response.txt",
         )
         write_json(final_path, result)
 
 
 def parse_args() -> argparse.Namespace:
     """
-    Parse command-line options for the comparative pipeline.
+    Parse command-line options for the comparison-to-synthesis pipeline.
     """
     parser = argparse.ArgumentParser(
-        description="Create comparative Danceverse video descriptions with Gemini."
+        description=(
+            "Get Danceverse video descriptions through comparison rounds "
+            "and final synthesis."
+        )
     )
-    parser.add_argument("--videos-dir", type=Path, default=Path("data/videos"))
+    parser.add_argument("--videos-dir", type=Path, default=Path("data_upload/compressed"))
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("data/comparative_descriptions"),
+        default=Path("data/descriptions"),
     )
     parser.add_argument("--group-size", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
@@ -744,14 +849,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Regenerate existing group and final JSON files.",
+        help="Regenerate existing round and structured final JSON files.",
     )
     return parser.parse_args()
 
 
 def main() -> None:
     """
-    Run two comparative rounds, then synthesize final descriptions.
+    Run two comparison rounds, then synthesize final descriptions.
     """
     args = parse_args()
     videos_dir = resolve_project_path(args.videos_dir)
@@ -805,16 +910,13 @@ def main() -> None:
             overwrite=args.overwrite,
         )
 
-        round1_by_video = collect_video_descriptions(round1_outputs)
-        round2_by_video = collect_video_descriptions(round2_outputs)
-
         run_final_synthesis(
             client=client,
             video_paths=video_paths,
             video_ids=video_ids,
             output_dir=output_dir,
-            round1_by_video=round1_by_video,
-            round2_by_video=round2_by_video,
+            round1_by_video=round1_outputs,
+            round2_by_video=round2_outputs,
             model=args.model,
             fps=args.fps,
             overwrite=args.overwrite,
@@ -825,14 +927,12 @@ def main() -> None:
         video_ids=video_ids,
         videos_dir=videos_dir,
         output_dir=output_dir,
-        round1_outputs=round1_outputs,
-        round2_outputs=round2_outputs,
     )
     index_path = output_dir / "index.json"
     write_json(index_path, index)
     print(f"Wrote index: {index_path}")
 
-    print("\nComparative pipeline complete.")
+    print("\nDescription pipeline complete.")
 
 
 if __name__ == "__main__":
