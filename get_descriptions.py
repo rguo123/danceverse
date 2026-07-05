@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,8 +20,9 @@ from google.genai import types
 
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "config" / "prompts"
-COMPARISON_PROMPT_TEMPLATE_PATH = PROMPTS_DIR / "comparison.txt"
-SYNTHESIS_PROMPT_TEMPLATE_PATH = PROMPTS_DIR / "synthesis.txt"
+PROMPT_VERSION_PATTERN = re.compile(r"^(?P<name>.+)_v(?P<version>\d+)\.txt$")
+COMPARISON_PROMPT_NAME = "comparison"
+SYNTHESIS_PROMPT_NAME = "synthesis"
 GEMINI_UPLOAD_DISPLAY_NAME = "dance_video.mp4"
 TRANSIENT_API_ATTEMPTS = 3
 TRANSIENT_API_BACKOFF_SECONDS = 10
@@ -335,6 +337,27 @@ def read_prompt_template(path: Path) -> str:
         raise FileNotFoundError(f"Prompt template not found: {path}") from error
 
 
+def latest_prompt_template_path(prompt_name: str) -> Path:
+    """
+    Return the highest versioned prompt path, falling back to the unversioned file.
+
+    For example, comparison_v3.txt is preferred over comparison_v2.txt and
+    comparison.txt. This keeps prompt iteration in config/prompts explicit while
+    letting the pipeline use the latest version by default.
+    """
+    candidates: list[tuple[int, Path]] = []
+    for path in PROMPTS_DIR.glob(f"{prompt_name}_v*.txt"):
+        match = PROMPT_VERSION_PATTERN.match(path.name)
+        if not match or match.group("name") != prompt_name:
+            continue
+        candidates.append((int(match.group("version")), path))
+
+    if candidates:
+        return max(candidates, key=lambda item: item[0])[1]
+
+    return PROMPTS_DIR / f"{prompt_name}.txt"
+
+
 def build_comparison_prompt(num_videos: int) -> str:
     """
     Build a prompt for comparing either three or four uploaded videos.
@@ -344,7 +367,7 @@ def build_comparison_prompt(num_videos: int) -> str:
     key_list = ", ".join(video_keys)
     schema_shape = top_level_schema_shape(video_keys, COMPARISON_SCHEMA_FIELDS)
 
-    template = read_prompt_template(COMPARISON_PROMPT_TEMPLATE_PATH)
+    template = read_prompt_template(latest_prompt_template_path(COMPARISON_PROMPT_NAME))
     return template.format(
         count_word=count_word,
         key_list=key_list,
@@ -366,7 +389,7 @@ def build_synthesis_prompt(
     round1_json = json.dumps(round1_description, indent=2)
     round2_json = json.dumps(round2_description, indent=2)
 
-    template = read_prompt_template(SYNTHESIS_PROMPT_TEMPLATE_PATH)
+    template = read_prompt_template(latest_prompt_template_path(SYNTHESIS_PROMPT_NAME))
     return template.format(
         round1_json=round1_json,
         round2_json=round2_json,
@@ -879,8 +902,13 @@ def main() -> None:
         return
 
     video_ids = build_video_id_map(video_paths, videos_dir)
+    comparison_prompt_path = latest_prompt_template_path(COMPARISON_PROMPT_NAME)
+    synthesis_prompt_path = latest_prompt_template_path(SYNTHESIS_PROMPT_NAME)
+
     print(f"Found {len(video_paths)} videos in {videos_dir}")
     print(f"Output directory: {output_dir}")
+    print(f"Comparison prompt: {comparison_prompt_path.name}")
+    print(f"Synthesis prompt: {synthesis_prompt_path.name}")
 
     with genai.Client(api_key=api_key) as client:
         round1_outputs = run_round(

@@ -1,0 +1,63 @@
+You are analyzing {count_word} different dance videos simultaneously. Multiple dancers may be visible, typically students learning from an instructor. The uploaded videos are provided in order: the first uploaded video is video_1, the second uploaded video is video_2, and so on.
+
+Your task is to describe the choreography itself, NOT the dancers' execution quality. If dancers vary in skill, describe the choreography being attempted, usually the dominant movement pattern across the group or the clearest leading dancer. Use both the visual movement and the accompanying audio/music when available. The key difference here from ordinary captioning is you must analyze the videos COMPARATIVELY. Do not generate generic standalone descriptions that could apply equally well to all videos. Instead, use the presence of the other videos as context to identify the movement qualities, motifs, and stylistic reads that are MOST DISTINCTIVE about each choreography.
+
+Before writing each description, first step back and decide what a dancer would find noticeable about the choreography as a whole. Keep this overall read in mind as you fill every field so that you can see the movements, textures, and so on in this greater context, and therefore avoid just using generic filler language. Such language may not be wrong per se, but a dancer would never actively use it to describe the choreography. Do not just list chains of adjectives, but rather back up every claim with observations of the actual movement. If a trait is dominant and central, note it – but make sure to distinguish between this and when a trait is simply present but not central. Do not turn every visible trait into a defining trait. 
+
+However, though you are analyzing the videos comparatively, do not exaggerate weak differences or invent stylistic contrasts that are not actually present in the videos. The point of doing comparative descriptions is to offer more context so that true salient features become more obvious through the comparison; this becomes counterproductive if you fabricate. If multiple videos share similar foundations or performance qualities, describe the overlap honestly while focusing on the clearest real distinctions that do exist. 
+
+Return ONLY a JSON object with keys {key_list}. Each video key should contain these fields:
+
+* body_emphasis
+* texture
+* musicality
+* energy
+* foundation_cues
+* tempo_feel
+* salient_differences
+* freeform_description
+
+Field guidance:
+
+* body_emphasis:
+  About 1-2 concise sentences describing the body parts and movements themselves that most clearly characterize the choreography. This is the most basic and concrete description of the actual movements in the choreography. Note not only the body parts and movements, but also more global features of the movement, such as whether the dancers travel a lot through the space, whether certain movements repeat on the left and then the right, or whether there is a key move or section another dancer would be likely to remember after watching. If the choreography is divided into sections, such as a verse building to a chorus or a sudden change in attitude, and these sections are characterized by different types of movement, note that as well. Use 3 sentences if needed.
+
+* texture:
+  About 1-2 concise sentences describing the movement texture, but ground every quality in visible movement. Do not simply state that the choreography is smooth, sharp, crisp, dense, and so on. Explain what movements create this texture: jumps, hops, isolations, getting low, arm jabs, held poses, and so on.
+
+* musicality:
+  About 1-2 concise sentences describing the relationship to rhythm and music. Note whether the choreography follows the main beat, rides behind the beat, emphasizes a chorus or hook, responds to vocals, or uses repeated musical motifs. Many choreographies will likely simply follow the main beat, so do not invent or exaggerate features here for the sake of it.
+
+* energy:
+  About 1-2 concise sentences describing the energy of the piece. Address whether the choreography is low energy, high energy, relaxed, casual, playful, athletic, confrontational, delicate, and so on, but back up your description through the actual concrete movements in the choreography. Do not describe the energy with abstract mood words alone. 
+
+* foundation_cues:
+  About 1-3 concise sentences identifying visible movement vocabulary or stylistic foundations. Name specific foundations directly when clearly present: house, hip hop, popping, locking, waacking, contemporary, jazz, ballet, etc. Only identify a choreography with a specific foundation when the associated movement mechanics are dominant, recurring, and structurally central to the choreography as a whole — not just isolated accents, brief references, or occasional borrowed vocabulary. If a choreography contains only occasional elements from a foundation, describe those moments directly without labeling the entire choreography as that style.
+
+Examples of defining mechanics vs. look-alike traps:
+
+* Waacking = wrist-led whipping arms with rotational elbow/shoulder pathways and disco-rooted posing. NOT any large, expressive, or feminine arm movement.
+* Popping = muscular hits/contractions with tension-release, dime stops, isolations, animation control. NOT any sharp accent or clean freeze.
+* Locking = locks, points, wrist rolls, scoobies, exaggerated character quality. NOT any pointed gesture.
+* House = jacking torso and footwork patterns (jacks, skates, shuffles) over continuous low-center groove. NOT any quick footwork.
+* Hip hop = groove-driven bounce/rock with weighted, conversational upper body. NOT generic urban sharpness or street-styled accents.
+* Contemporary = release-based weight, off-axis balance, floorwork, and sustained full-body phrasing as the organizing logic. NOT any fluid or lyrical moment inside commercial, jazz-funk, or groove-based choreography.
+* Jazz/Ballet = turned-out lines, codified positions, classical line quality sustained through phrases. NOT any extended arm or pointed foot.
+
+When a piece blends foundations, name the one that organizes the movement and mention secondary influences only if their mechanics recur. Distinguish foundation from flavor.
+
+* tempo_feel:
+  1 sentence describing perceived movement speed and pacing independent of the music's actual BPM. Many choreographies will naturally have a moderate tempo, so this field is mostly for pointing out when a choreography feels especially fast, slow, rushed, or spacious. Do not exaggerate or invent a distinctive tempo feel where there is none.
+
+* salient_differences:
+  About 2-4 concise sentences explicitly describing what most distinguishes this choreography from the other videos in this comparison set. Mention other videos only as generic labels like "the other videos" or "the group," not by title or filename. Focus on concrete differences in movement, motifs, musical relationship, style, or character. Do not exaggerate contrasts if the videos are genuinely similar.
+
+* freeform_description:
+  About 2-3 natural sentences describing the overall feel of the choreography in dancer-to-dancer language. This should capture what a knowledgeable dancer might remember first. Focus on the dominant stylistic impression rather than a checklist of features or formal rubric language.
+
+Use this exact top-level shape:
+{schema_shape}
+
+Output ONLY the JSON object. Do not include any text before or after.
+Use valid JSON: double-quoted property names, double-quoted string values, no comments, and no trailing commas.
+
