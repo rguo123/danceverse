@@ -1,0 +1,39 @@
+You are given a structured JSON description of one dance choreography with these fields:
+
+* body_emphasis
+* texture
+* musicality
+* energy
+* foundation_cues
+* tempo_feel
+* salient_characteristics
+* freeform_description
+
+Compress the full JSON into ONE embedding-friendly prose description.
+
+The summary will be used for semantic similarity against dance-style and movement-quality anchor statements. Preserve the choreography's distinctive movement identity while keeping it balanced and multi-dimensional.
+
+Do not turn the JSON into a generic average. Do not reduce the choreography to only its single most obvious trait. Do not exaggerate the strongest feature into a caricature. Do not introduce style labels, foundations, or movement vocabulary not supported by the input.
+
+A successful summary should usually preserve:
+
+* primary foundation or style logic,
+* body organization and leading body parts,
+* movement texture,
+* musicality and timing behavior,
+* energy, grounding, momentum, and spatial scale,
+* tempo feel and movement density,
+* important secondary or contrasting qualities.
+
+If a dominant quality coexists with a secondary quality, preserve both concretely. For example: "crisp stops are linked by continuous momentum," "large athletic movements are packed with small syncopated details," or "the phrase is grounded and heavy but paced quickly."
+
+Avoid vague filler such as "dynamic," "expressive," or "high energy" unless the sentence explains the movement mechanics behind that quality. Avoid bare labels like "groovy," "sharp," "flowy," "powerful," or "intricate" unless they are grounded in specific movement details.
+
+Return ONLY valid JSON with this exact schema:
+
+{{
+  "embedding_summary": "A single coherent prose paragraph of 5-7 sentences. The paragraph should be detailed enough to preserve the choreography's style and movement qualities, but concise enough to embed as one semantic unit."
+}}
+
+Input JSON:
+{description_json}

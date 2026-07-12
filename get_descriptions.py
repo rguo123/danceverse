@@ -1,4 +1,4 @@
-"""Get Danceverse video descriptions by comparing groups, then synthesizing final descriptions."""
+"""Get Danceverse video descriptions by comparing groups of videos."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Callable, Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar
 
 from dotenv import load_dotenv
 from google import genai
@@ -22,25 +22,29 @@ from google.genai import types
 PROMPTS_DIR = Path(__file__).resolve().parent / "config" / "prompts"
 PROMPT_VERSION_PATTERN = re.compile(r"^(?P<name>.+)_v(?P<version>\d+)\.txt$")
 COMPARISON_PROMPT_NAME = "comparison"
-SYNTHESIS_PROMPT_NAME = "synthesis"
+COMPARISON_EXEMPLAR_PROMPT_NAME = "comparison_exemplar"
+COMPARISON_MODES = ("random", "exemplar", "monster")
 GEMINI_UPLOAD_DISPLAY_NAME = "dance_video.mp4"
+DEFAULT_EXEMPLAR_DIR = Path("data_upload/exemplars")
+EXEMPLAR_PROMPT_REFERENCE_COUNT = 3
+MONSTER_RANDOM_VARIANTS = ("random1", "random2")
+MONSTER_EXEMPLAR_VARIANTS = ("exemplar1", "exemplar2")
+MONSTER_VARIANTS = (*MONSTER_RANDOM_VARIANTS, *MONSTER_EXEMPLAR_VARIANTS)
+COMPARISON_SCHEMA_FIELDS = [
+    "freeform_description",
+    "body_emphasis",
+    "energy",
+    "foundation_cues",
+    "musicality",
+    "tempo_feel",
+    "texture",
+    "salient_differences",
+]
 TRANSIENT_API_ATTEMPTS = 3
 TRANSIENT_API_BACKOFF_SECONDS = 10
 GEMINI_REQUEST_TIMEOUT_MS = 120_000
 
 T = TypeVar("T")
-
-COMPARISON_SCHEMA_FIELDS = [
-    "body_emphasis",
-    "texture",
-    "musicality",
-    "energy",
-    "foundation_cues",
-    "tempo_feel",
-    "salient_differences",
-    "freeform_description",
-]
-
 
 def is_transient_api_error(error: Exception) -> bool:
     """
@@ -60,7 +64,10 @@ def is_transient_api_error(error: Exception) -> bool:
             "503",
             "504",
             "Internal error encountered",
+            "No route to host",
             "ReadTimeout",
+            "ReadError",
+            "nodename nor servname provided",
             "timed out",
             "timeout",
         ]
@@ -197,39 +204,158 @@ def partition_videos(
     return groups
 
 
+def path_label(path: Path, root: Path) -> str:
+    """
+    Return a stable local path label for logs and metadata.
+    """
+    try:
+        return str(path.relative_to(root))
+    except ValueError:
+        return str(path)
+
+
+def build_video_source_labels(video_paths: list[Path], root: Path) -> dict[Path, str]:
+    """
+    Build local source labels without exposing them to Gemini.
+    """
+    return {path: path_label(path, root) for path in video_paths}
+
+
+def select_exemplar_videos(
+    video_paths: list[Path],
+    video_ids: dict[Path, str],
+    exemplar_prefixes: Optional[list[str]],
+) -> list[Path]:
+    """
+    Pick exemplar videos either by requested prefixes or by sorted directory order.
+    """
+    if not exemplar_prefixes:
+        return sorted(video_paths, key=lambda path: video_ids[path])
+
+    exemplars = []
+    for prefix in exemplar_prefixes:
+        matches = [
+            path
+            for path in video_paths
+            if video_ids[path].lower().startswith(prefix.lower())
+        ]
+        if not matches:
+            raise ValueError(f"No exemplar video matched prefix {prefix!r}.")
+
+        exemplars.append(sorted(matches, key=lambda path: video_ids[path])[0])
+
+    return exemplars
+
+
+def exemplar_comparison_groups(
+    video_paths: list[Path],
+    exemplars: list[Path],
+) -> list[list[Path]]:
+    """
+    Build one group per target video, using shared exemplar context videos.
+    """
+    groups = []
+    for target_path in video_paths:
+        groups.append([target_path, *exemplars])
+
+    return groups
+
+
+def validate_exemplar_set(exemplars: list[Path]) -> None:
+    """
+    Ensure exemplar mode matches comparison_exemplar_v0.txt.
+    """
+    if len(exemplars) != EXEMPLAR_PROMPT_REFERENCE_COUNT:
+        raise ValueError(
+            "Exemplar comparison requires exactly "
+            f"{EXEMPLAR_PROMPT_REFERENCE_COUNT} exemplar videos for "
+            "comparison_exemplar_v0.txt."
+        )
+
+
+def resolve_comparison_mode(args: argparse.Namespace) -> str:
+    """
+    Resolve the new explicit mode flag, honoring the legacy exemplar flag.
+    """
+    if args.comparison_mode:
+        if args.compare_with_exemplar is not None:
+            legacy_mode = "exemplar" if args.compare_with_exemplar else "random"
+            if legacy_mode != args.comparison_mode:
+                raise ValueError(
+                    "--comparison-mode conflicts with deprecated "
+                    "--compare-with-exemplar."
+                )
+        return args.comparison_mode
+
+    if args.compare_with_exemplar is not None:
+        return "exemplar" if args.compare_with_exemplar else "random"
+
+    return "random"
+
+
+def prompt_name_for_comparison_mode(comparison_mode: str) -> str:
+    """
+    Return the prompt family for a comparison mode.
+    """
+    if comparison_mode in {"exemplar", "monster_exemplar"}:
+        return COMPARISON_EXEMPLAR_PROMPT_NAME
+    if comparison_mode in {"random", "monster_random"}:
+        return COMPARISON_PROMPT_NAME
+
+    raise ValueError(f"Unsupported comparison mode: {comparison_mode}")
+
+
+def monster_seed(base_seed: int, round_number: int, random_variant_index: int) -> int:
+    """
+    Return a deterministic seed for a monster-mode random variant.
+    """
+    return base_seed + (round_number - 1) * len(MONSTER_RANDOM_VARIANTS) + random_variant_index
+
+
 def pretty_video_count(num_videos: int) -> str:
     """
     Return the word Gemini should see in the comparison prompt.
     """
-    if num_videos == 3:
-        return "THREE"
-    if num_videos == 4:
-        return "FOUR"
-    raise ValueError("Comparative prompts currently support only 3 or 4 videos.")
+    count_words = {
+        3: "THREE",
+        4: "FOUR",
+        5: "FIVE",
+    }
+    try:
+        return count_words[num_videos]
+    except KeyError as error:
+        raise ValueError("Comparative prompts currently support 3, 4, or 5 videos.") from error
 
 
-def schema_lines(fields: list[str]) -> str:
-    """
-    Render simple JSON-schema field guidance inside prompts.
-    """
-    lines = []
-    for index, field in enumerate(fields):
-        comma = "," if index < len(fields) - 1 else ""
-        lines.append(f'    "{field}": "..."{comma}')
-
-    return "\n".join(lines)
-
-
-def top_level_schema_shape(video_keys: list[str], fields: list[str]) -> str:
+def top_level_schema_shape(
+    video_keys: list[str],
+    fields: Optional[list[str]] = None,
+) -> str:
     """
     Render the exact top-level JSON shape expected from Gemini.
     """
     objects = []
     for index, video_key in enumerate(video_keys):
         comma = "," if index < len(video_keys) - 1 else ""
-        objects.append(f'  "{video_key}": {{\n{schema_lines(fields)}\n  }}{comma}')
+        if fields is None:
+            objects.append(f'  "{video_key}": "..."{comma}')
+            continue
+
+        field_lines = []
+        for field_index, field in enumerate(fields):
+            field_comma = "," if field_index < len(fields) - 1 else ""
+            field_lines.append(f'    "{field}": "..."{field_comma}')
+        field_body = "\n".join(field_lines)
+        objects.append(f'  "{video_key}": {{\n{field_body}\n  }}{comma}')
 
     return "{\n" + "\n".join(objects) + "\n}"
+
+
+def prompt_uses_field_schema(template: str) -> bool:
+    """
+    Return true when the prompt requests nested per-video description fields.
+    """
+    return "Each video key should contain these fields:" in template
 
 
 def create_downsampled_video(video_path: Path, fps: float) -> Path:
@@ -358,16 +484,23 @@ def latest_prompt_template_path(prompt_name: str) -> Path:
     return PROMPTS_DIR / f"{prompt_name}.txt"
 
 
-def build_comparison_prompt(num_videos: int) -> str:
+def build_comparison_prompt(
+    num_videos: int,
+    prompt_name: str,
+    response_video_count: Optional[int] = None,
+) -> str:
     """
-    Build a prompt for comparing either three or four uploaded videos.
+    Build a prompt for comparing uploaded videos.
     """
     count_word = pretty_video_count(num_videos)
-    video_keys = [f"video_{index}" for index in range(1, num_videos + 1)]
+    output_count = response_video_count or num_videos
+    video_keys = [f"video_{index}" for index in range(1, output_count + 1)]
     key_list = ", ".join(video_keys)
-    schema_shape = top_level_schema_shape(video_keys, COMPARISON_SCHEMA_FIELDS)
 
-    template = read_prompt_template(latest_prompt_template_path(COMPARISON_PROMPT_NAME))
+    template = read_prompt_template(latest_prompt_template_path(prompt_name))
+    fields = COMPARISON_SCHEMA_FIELDS if prompt_uses_field_schema(template) else None
+    schema_shape = top_level_schema_shape(video_keys, fields=fields)
+
     return template.format(
         count_word=count_word,
         key_list=key_list,
@@ -375,28 +508,7 @@ def build_comparison_prompt(num_videos: int) -> str:
     )
 
 
-def build_synthesis_prompt(
-    video_id: str,
-    round1_description: dict,
-    round2_description: dict,
-) -> str:
-    """
-    Build a prompt for synthesizing one final standalone description.
-    """
-    # Keep video_id in the signature for local bookkeeping, but do not include
-    # it in the prompt because filenames can leak style labels.
-    _ = video_id
-    round1_json = json.dumps(round1_description, indent=2)
-    round2_json = json.dumps(round2_description, indent=2)
-
-    template = read_prompt_template(latest_prompt_template_path(SYNTHESIS_PROMPT_NAME))
-    return template.format(
-        round1_json=round1_json,
-        round2_json=round2_json,
-    )
-
-
-def write_json(path: Path, data: dict) -> None:
+def write_json(path: Path, data: Any) -> None:
     """
     Save pretty JSON, creating parent folders first.
     """
@@ -404,7 +516,7 @@ def write_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def read_json(path: Path) -> dict:
+def read_json(path: Path) -> Any:
     """
     Read a JSON file into a dictionary.
     """
@@ -550,10 +662,14 @@ def cleanup_uploads_and_temp_files(
 def group_context(
     group: list[Path],
     video_ids: dict[Path, str],
-    videos_dir: Path,
+    video_source_labels: dict[Path, str],
     round_name: str,
     group_index: int,
-    seed: int,
+    seed: Optional[int],
+    write_video_keys: Optional[list[str]] = None,
+    grouping_mode: str = "random",
+    comparison_attempt: Optional[int] = None,
+    description_variant: Optional[str] = None,
 ) -> dict:
     """
     Build stable metadata for one comparison group.
@@ -562,13 +678,17 @@ def group_context(
     for index, video_path in enumerate(group, start=1):
         videos[f"video_{index}"] = {
             "video_id": video_ids[video_path],
-            "filepath": str(video_path.relative_to(videos_dir)),
+            "filepath": video_source_labels[video_path],
         }
 
     return {
         "round": round_name,
         "group_index": group_index,
         "seed": seed,
+        "grouping_mode": grouping_mode,
+        "comparison_attempt": comparison_attempt,
+        "description_variant": description_variant,
+        "write_video_keys": write_video_keys or list(videos),
         "videos": videos,
     }
 
@@ -582,11 +702,20 @@ def round_suffix(round_name: str) -> str:
     return round_name
 
 
-def round_description_path(round_dir: Path, video_id: str, round_name: str) -> Path:
+def round_description_path(
+    round_dir: Path,
+    video_id: str,
+    round_name: str,
+    description_variant: Optional[str] = None,
+) -> Path:
     """
     Return the per-video comparison description path for a round.
     """
-    return round_dir / f"{video_id}.{round_suffix(round_name)}.json"
+    suffix = round_suffix(round_name)
+    if description_variant:
+        return round_dir / f"{video_id}.{suffix}.{description_variant}.json"
+
+    return round_dir / f"{video_id}.{suffix}.json"
 
 
 def write_round_descriptions(
@@ -594,13 +723,14 @@ def write_round_descriptions(
     round_name: str,
     group_result: dict,
     context: dict,
-) -> dict[str, dict]:
+) -> dict[str, Any]:
     """
     Split one group response into per-video round description JSON files.
     """
     descriptions_by_video = {}
 
-    for video_key, video_info in context["videos"].items():
+    for video_key in context.get("write_video_keys", context["videos"].keys()):
+        video_info = context["videos"][video_key]
         if video_key not in group_result:
             raise ValueError(
                 f"Missing {video_key} in {round_name} group "
@@ -609,10 +739,25 @@ def write_round_descriptions(
 
         video_id = video_info["video_id"]
         description = group_result[video_key]
-        write_json(round_description_path(round_dir, video_id, round_name), description)
+        write_json(
+            round_description_path(
+                round_dir,
+                video_id,
+                round_name,
+                context.get("description_variant"),
+            ),
+            description,
+        )
         descriptions_by_video[video_id] = description
 
     return descriptions_by_video
+
+
+def write_group_contexts(round_dir: Path, round_name: str, group_contexts: list[dict]) -> None:
+    """
+    Persist group assignments as the round progresses.
+    """
+    write_json(round_dir / "_groups.json", {"round": round_name, "groups": group_contexts})
 
 
 def run_comparison_group(
@@ -621,6 +766,8 @@ def run_comparison_group(
     model: str,
     fps: float,
     raw_response_path: Path,
+    prompt_name: str,
+    response_video_count: Optional[int] = None,
 ) -> dict:
     """
     Upload one group and ask Gemini for comparison descriptions.
@@ -630,7 +777,11 @@ def run_comparison_group(
 
     try:
         uploaded_files, processed_paths = upload_processed_videos(client, group, fps)
-        prompt = build_comparison_prompt(len(group))
+        prompt = build_comparison_prompt(
+            len(group),
+            prompt_name=prompt_name,
+            response_video_count=response_video_count,
+        )
         response = retry_transient_api_call(
             f"generating comparison group for {', '.join(path.name for path in group)}",
             lambda: client.models.generate_content(
@@ -648,42 +799,104 @@ def run_round(
     client: genai.Client,
     round_name: str,
     seed: int,
+    comparison_attempt: int,
     video_paths: list[Path],
     video_ids: dict[Path, str],
-    videos_dir: Path,
+    video_source_labels: dict[Path, str],
     output_dir: Path,
     group_size: int,
     fps: float,
     model: str,
     overwrite: bool,
-) -> dict[str, dict]:
+    comparison_mode: str,
+    exemplars: list[Path],
+    description_variant: Optional[str] = None,
+    group_contexts: Optional[list[dict]] = None,
+) -> dict[str, Any]:
     """
     Run one comparison-description round and return descriptions by video_id.
     """
-    groups = partition_videos(video_paths, group_size, seed)
+    exemplar_ids: list[str] = []
+    if comparison_mode in {"exemplar", "monster_exemplar"}:
+        validate_exemplar_set(exemplars)
+        exemplar_ids = [video_ids[path] for path in exemplars]
+        groups = exemplar_comparison_groups(video_paths, exemplars)
+        grouping_mode = "exemplar"
+        prompt_name = prompt_name_for_comparison_mode(comparison_mode)
+        write_video_keys = ["video_1"]
+        response_video_count = 1
+        context_seed = None
+    elif comparison_mode in {"random", "monster_random"}:
+        groups = partition_videos(video_paths, group_size, seed)
+        grouping_mode = "random"
+        prompt_name = prompt_name_for_comparison_mode(comparison_mode)
+        write_video_keys = None
+        response_video_count = None
+        context_seed = seed
+    else:
+        raise ValueError(f"Unsupported comparison mode: {comparison_mode}")
+
     round_dir = output_dir / round_name
     round_dir.mkdir(parents=True, exist_ok=True)
 
     descriptions_by_video: dict[str, dict] = {}
-    group_contexts: list[dict] = []
-    print(f"\n{round_name}: {len(groups)} groups with seed {seed}")
+    if group_contexts is None:
+        group_contexts = []
+
+    variant_label = f" {description_variant}" if description_variant else ""
+    if comparison_mode in {"exemplar", "monster_exemplar"}:
+        print(
+            f"\n{round_name}{variant_label}: {len(groups)} exemplar attempts "
+            f"using {', '.join(exemplar_ids)}"
+        )
+    else:
+        print(f"\n{round_name}{variant_label}: {len(groups)} groups with seed {seed}")
 
     for group_index, group in enumerate(groups):
-        raw_response_path = round_dir / f"group_{group_index:03d}_raw_response.txt"
-        context = group_context(group, video_ids, videos_dir, round_name, group_index, seed)
+        raw_stem = f"group_{group_index:03d}"
+        if description_variant:
+            raw_stem = f"{raw_stem}.{description_variant}"
+        raw_response_path = round_dir / f"{raw_stem}_raw_response.txt"
+        context = group_context(
+            group,
+            video_ids,
+            video_source_labels,
+            round_name,
+            group_index,
+            context_seed,
+            write_video_keys=write_video_keys,
+            grouping_mode=grouping_mode,
+            comparison_attempt=comparison_attempt,
+            description_variant=description_variant,
+        )
         group_contexts.append(context)
 
         existing_paths = [
-            round_description_path(round_dir, video_info["video_id"], round_name)
-            for video_info in context["videos"].values()
+            round_description_path(
+                round_dir,
+                context["videos"][video_key]["video_id"],
+                round_name,
+                description_variant,
+            )
+            for video_key in context.get("write_video_keys", context["videos"].keys())
         ]
         if all(path.exists() for path in existing_paths) and not overwrite:
-            print(f"SKIP {round_name} group {group_index:03d}: per-video files exist")
-            for video_info in context["videos"].values():
+            print(
+                f"SKIP {round_name}{variant_label} group {group_index:03d}: "
+                "per-video files exist"
+            )
+            for video_key in context.get("write_video_keys", context["videos"].keys()):
+                video_info = context["videos"][video_key]
                 video_id = video_info["video_id"]
                 descriptions_by_video[video_id] = read_json(
-                    round_description_path(round_dir, video_id, round_name)
+                    round_description_path(
+                        round_dir,
+                        video_id,
+                        round_name,
+                        description_variant,
+                    )
                 )
+            write_group_contexts(round_dir, round_name, group_contexts)
             continue
 
         if not overwrite:
@@ -701,162 +914,98 @@ def run_round(
                         context,
                     )
                 )
+                write_group_contexts(round_dir, round_name, group_contexts)
                 continue
 
         print(
-            f"PROCESS {round_name} group {group_index:03d}: "
+            f"PROCESS {round_name}{variant_label} group {group_index:03d}: "
             + ", ".join(video_ids[path] for path in group)
         )
         try:
-            result = run_comparison_group(client, group, model, fps, raw_response_path)
+            result = run_comparison_group(
+                client,
+                group,
+                model,
+                fps,
+                raw_response_path,
+                prompt_name=prompt_name,
+                response_video_count=response_video_count,
+            )
         except Exception as error:
             video_list = ", ".join(video_ids[path] for path in group)
             raise RuntimeError(
-                f"Failed while processing {round_name} group {group_index:03d} "
+                f"Failed while processing {round_name}{variant_label} "
+                f"group {group_index:03d} "
                 f"({video_list})."
             ) from error
-        descriptions_by_video.update(
-            write_round_descriptions(round_dir, round_name, result, context)
+        written_descriptions = write_round_descriptions(
+            round_dir,
+            round_name,
+            result,
+            context,
+        )
+        descriptions_by_video.update(written_descriptions)
+        write_group_contexts(round_dir, round_name, group_contexts)
+        print(
+            f"WROTE {round_name}{variant_label} group {group_index:03d}: "
+            f"{len(written_descriptions)} per-video files"
         )
 
-    write_json(round_dir / "_groups.json", {"round": round_name, "groups": group_contexts})
+    write_group_contexts(round_dir, round_name, group_contexts)
     return descriptions_by_video
-
-
-def final_structured_description_path(final_structured_dir: Path, video_id: str) -> Path:
-    """
-    Return the final structured description path for a video.
-    """
-    return final_structured_dir / f"{video_id}.description.json"
 
 
 def build_master_index(
     video_paths: list[Path],
     video_ids: dict[Path, str],
-    videos_dir: Path,
+    video_source_labels: dict[Path, str],
     output_dir: Path,
+    round_names: list[str],
+    description_variants: Optional[list[str]] = None,
 ) -> dict:
     """
-    Build a compact index from video_id to source and output artifacts.
+    Build a compact index from video_id to source and comparison artifacts.
     """
-    round1_dir = output_dir / "round1"
-    round2_dir = output_dir / "round2"
-    final_structured_dir = output_dir / "final_structured"
-
     index = {}
     for video_path in video_paths:
         video_id = video_ids[video_path]
-        final_structured_path = final_structured_description_path(
-            final_structured_dir,
-            video_id,
-        )
-        index[video_id] = {
-            "filepath": str(video_path.relative_to(videos_dir)),
-            "round1_description_path": str(
-                round_description_path(round1_dir, video_id, "round1").relative_to(
-                    output_dir
-                )
-            ),
-            "round2_description_path": str(
-                round_description_path(round2_dir, video_id, "round2").relative_to(
-                    output_dir
-                )
-            ),
-            "final_structured_description_path": str(
-                final_structured_path.relative_to(output_dir)
-            ),
+        video_index = {
+            "filepath": video_source_labels[video_path],
+            "comparison_description_paths": {},
         }
+        for round_name in round_names:
+            round_dir = output_dir / round_name
+            if description_variants:
+                video_index["comparison_description_paths"][round_name] = {
+                    variant: str(
+                        round_description_path(
+                            round_dir,
+                            video_id,
+                            round_name,
+                            variant,
+                        ).relative_to(output_dir)
+                    )
+                    for variant in description_variants
+                }
+            else:
+                video_index["comparison_description_paths"][round_name] = str(
+                    round_description_path(round_dir, video_id, round_name).relative_to(
+                        output_dir
+                    )
+                )
+
+        index[video_id] = video_index
 
     return index
 
 
-def run_synthesis(
-    client: genai.Client,
-    video_path: Path,
-    video_id: str,
-    round1_description: dict,
-    round2_description: dict,
-    model: str,
-    fps: float,
-    raw_response_path: Path,
-) -> dict:
-    """
-    Upload one video and synthesize a standalone description from both rounds.
-    """
-    uploaded_files: list[types.File] = []
-    processed_paths: list[Path] = []
-
-    try:
-        uploaded_files, processed_paths = upload_processed_videos(client, [video_path], fps)
-        prompt = build_synthesis_prompt(video_id, round1_description, round2_description)
-        response = retry_transient_api_call(
-            f"generating final synthesis for {video_id}",
-            lambda: client.models.generate_content(
-                model=model,
-                contents=[prompt, *uploaded_files],
-                config=json_generation_config(),
-            ),
-        )
-        return parse_response_json(response.text or "", raw_response_path)
-    finally:
-        cleanup_uploads_and_temp_files(client, uploaded_files, processed_paths)
-
-
-def run_final_synthesis(
-    client: genai.Client,
-    video_paths: list[Path],
-    video_ids: dict[Path, str],
-    output_dir: Path,
-    round1_by_video: dict[str, dict],
-    round2_by_video: dict[str, dict],
-    model: str,
-    fps: float,
-    overwrite: bool,
-) -> None:
-    """
-    Create final standalone per-video JSON files.
-    """
-    final_structured_dir = output_dir / "final_structured"
-    final_structured_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"\nfinal_structured: {len(video_paths)} videos")
-    for video_path in video_paths:
-        video_id = video_ids[video_path]
-        final_path = final_structured_description_path(final_structured_dir, video_id)
-
-        if final_path.exists() and not overwrite:
-            print(f"SKIP final_structured {video_id}: {final_path}")
-            continue
-
-        round1_description = round1_by_video.get(video_id)
-        round2_description = round2_by_video.get(video_id)
-        if round1_description is None or round2_description is None:
-            raise ValueError(
-                f"Expected exactly one round 1 and one round 2 description for {video_id}."
-            )
-
-        print(f"PROCESS final_structured {video_id}")
-        result = run_synthesis(
-            client=client,
-            video_path=video_path,
-            video_id=video_id,
-            round1_description=round1_description,
-            round2_description=round2_description,
-            model=model,
-            fps=fps,
-            raw_response_path=final_structured_dir / f"{video_id}_raw_response.txt",
-        )
-        write_json(final_path, result)
-
-
 def parse_args() -> argparse.Namespace:
     """
-    Parse command-line options for the comparison-to-synthesis pipeline.
+    Parse command-line options for the comparison-only pipeline.
     """
     parser = argparse.ArgumentParser(
         description=(
-            "Get Danceverse video descriptions through comparison rounds "
-            "and final synthesis."
+            "Get Danceverse video descriptions through comparison rounds."
         )
     )
     parser.add_argument("--videos-dir", type=Path, default=Path("data_upload/compressed"))
@@ -870,19 +1019,64 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fps", type=float, default=10)
     parser.add_argument("--model", default="gemini-2.5-pro")
     parser.add_argument(
+        "--comparison-rounds",
+        type=int,
+        default=2,
+        help="Number of comparison rounds to run. No synthesis is run.",
+    )
+    parser.add_argument(
+        "--comparison-mode",
+        choices=COMPARISON_MODES,
+        default=None,
+        help=(
+            "Comparison grouping mode. 'random' uses latest comparison_v*.txt; "
+            "'exemplar' uses latest comparison_exemplar_v*.txt; 'monster' "
+            "runs random1/random2/exemplar1/exemplar2 per round."
+        ),
+    )
+    parser.add_argument(
+        "--compare-with-exemplar",
+        type=int,
+        choices=[0, 1],
+        default=None,
+        help=(
+            "Deprecated alias for --comparison-mode exemplar when 1, random when 0."
+        ),
+    )
+    parser.add_argument(
+        "--exemplar-dir",
+        type=Path,
+        default=DEFAULT_EXEMPLAR_DIR,
+        help=(
+            "Directory of exemplar-only .mp4 files used when "
+            "--comparison-mode exemplar or monster."
+        ),
+    )
+    parser.add_argument(
+        "--exemplar-prefixes",
+        nargs="+",
+        default=None,
+        help=(
+            "Optional video-id prefixes to choose exemplars from --exemplar-dir. "
+            "If omitted, all videos in --exemplar-dir are used."
+        ),
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
-        help="Regenerate existing round and structured final JSON files.",
+        help="Regenerate existing comparison-round JSON files.",
     )
     return parser.parse_args()
 
 
 def main() -> None:
     """
-    Run two comparison rounds, then synthesize final descriptions.
+    Run comparison rounds only.
     """
     args = parse_args()
+    comparison_mode = resolve_comparison_mode(args)
     videos_dir = resolve_project_path(args.videos_dir)
+    exemplar_dir = resolve_project_path(args.exemplar_dir)
     output_dir = resolve_project_path(args.output_dir)
 
     load_dotenv()
@@ -892,69 +1086,150 @@ def main() -> None:
 
     if args.group_size < 3:
         raise ValueError("--group-size must be at least 3.")
+    if args.comparison_rounds < 1:
+        raise ValueError("--comparison-rounds must be at least 1.")
 
     if not videos_dir.exists():
         raise FileNotFoundError(f"Video folder not found: {videos_dir}")
 
-    video_paths = find_video_files(videos_dir)
-    if not video_paths:
+    target_video_paths = find_video_files(videos_dir)
+    if not target_video_paths:
         print(f"No .mp4 videos found in {videos_dir}.")
         return
 
-    video_ids = build_video_id_map(video_paths, videos_dir)
-    comparison_prompt_path = latest_prompt_template_path(COMPARISON_PROMPT_NAME)
-    synthesis_prompt_path = latest_prompt_template_path(SYNTHESIS_PROMPT_NAME)
+    target_video_ids = build_video_id_map(target_video_paths, videos_dir)
+    target_source_labels = build_video_source_labels(target_video_paths, videos_dir)
 
-    print(f"Found {len(video_paths)} videos in {videos_dir}")
+    exemplars: list[Path] = []
+    exemplar_video_ids: dict[Path, str] = {}
+    exemplar_source_labels: dict[Path, str] = {}
+    if comparison_mode in {"exemplar", "monster"}:
+        if not exemplar_dir.exists():
+            raise FileNotFoundError(f"Exemplar folder not found: {exemplar_dir}")
+
+        exemplar_video_paths = find_video_files(exemplar_dir)
+        if not exemplar_video_paths:
+            raise ValueError(f"No .mp4 exemplar videos found in {exemplar_dir}.")
+
+        exemplar_video_ids = build_video_id_map(exemplar_video_paths, exemplar_dir)
+        exemplar_source_labels = build_video_source_labels(
+            exemplar_video_paths,
+            exemplar_dir,
+        )
+        exemplars = select_exemplar_videos(
+            exemplar_video_paths,
+            exemplar_video_ids,
+            args.exemplar_prefixes,
+        )
+        validate_exemplar_set(exemplars)
+
+        exemplar_set = set(exemplars)
+        target_video_paths = [
+            video_path for video_path in target_video_paths if video_path not in exemplar_set
+        ]
+        target_video_ids = {
+            video_path: video_id
+            for video_path, video_id in target_video_ids.items()
+            if video_path in target_video_paths
+        }
+        target_source_labels = {
+            video_path: label
+            for video_path, label in target_source_labels.items()
+            if video_path in target_video_paths
+        }
+
+    video_ids = {**target_video_ids, **exemplar_video_ids}
+    video_source_labels = {**target_source_labels, **exemplar_source_labels}
+    if comparison_mode == "monster":
+        random_prompt_path = latest_prompt_template_path(COMPARISON_PROMPT_NAME)
+        exemplar_prompt_path = latest_prompt_template_path(COMPARISON_EXEMPLAR_PROMPT_NAME)
+    else:
+        comparison_prompt_name = prompt_name_for_comparison_mode(comparison_mode)
+        comparison_prompt_path = latest_prompt_template_path(comparison_prompt_name)
+
+    print(f"Found {len(target_video_paths)} target videos in {videos_dir}")
+    if comparison_mode in {"exemplar", "monster"}:
+        print(f"Found {len(exemplars)} exemplar videos in {exemplar_dir}")
+        print("Exemplars: " + ", ".join(video_ids[path] for path in exemplars))
     print(f"Output directory: {output_dir}")
-    print(f"Comparison prompt: {comparison_prompt_path.name}")
-    print(f"Synthesis prompt: {synthesis_prompt_path.name}")
+    print(f"Comparison mode: {comparison_mode}")
+    if comparison_mode == "monster":
+        print(f"Random comparison prompt: {random_prompt_path.name}")
+        print(f"Exemplar comparison prompt: {exemplar_prompt_path.name}")
+        print("Description variants: " + ", ".join(MONSTER_VARIANTS))
+    else:
+        print(f"Comparison prompt: {comparison_prompt_path.name}")
 
     with genai.Client(api_key=api_key) as client:
-        round1_outputs = run_round(
-            client=client,
-            round_name="round1",
-            seed=args.seed,
-            video_paths=video_paths,
-            video_ids=video_ids,
-            videos_dir=videos_dir,
-            output_dir=output_dir,
-            group_size=args.group_size,
-            fps=args.fps,
-            model=args.model,
-            overwrite=args.overwrite,
-        )
-        round2_outputs = run_round(
-            client=client,
-            round_name="round2",
-            seed=args.seed + 1,
-            video_paths=video_paths,
-            video_ids=video_ids,
-            videos_dir=videos_dir,
-            output_dir=output_dir,
-            group_size=args.group_size,
-            fps=args.fps,
-            model=args.model,
-            overwrite=args.overwrite,
-        )
-
-        run_final_synthesis(
-            client=client,
-            video_paths=video_paths,
-            video_ids=video_ids,
-            output_dir=output_dir,
-            round1_by_video=round1_outputs,
-            round2_by_video=round2_outputs,
-            model=args.model,
-            fps=args.fps,
-            overwrite=args.overwrite,
-        )
+        round_names = []
+        for round_number in range(1, args.comparison_rounds + 1):
+            round_name = f"round{round_number}"
+            round_names.append(round_name)
+            if comparison_mode == "monster":
+                group_contexts: list[dict] = []
+                for variant_index, variant in enumerate(MONSTER_RANDOM_VARIANTS):
+                    run_round(
+                        client=client,
+                        round_name=round_name,
+                        seed=monster_seed(args.seed, round_number, variant_index),
+                        comparison_attempt=round_number,
+                        video_paths=target_video_paths,
+                        video_ids=video_ids,
+                        video_source_labels=video_source_labels,
+                        output_dir=output_dir,
+                        group_size=args.group_size,
+                        fps=args.fps,
+                        model=args.model,
+                        overwrite=args.overwrite,
+                        comparison_mode="monster_random",
+                        exemplars=exemplars,
+                        description_variant=variant,
+                        group_contexts=group_contexts,
+                    )
+                for variant in MONSTER_EXEMPLAR_VARIANTS:
+                    run_round(
+                        client=client,
+                        round_name=round_name,
+                        seed=args.seed,
+                        comparison_attempt=round_number,
+                        video_paths=target_video_paths,
+                        video_ids=video_ids,
+                        video_source_labels=video_source_labels,
+                        output_dir=output_dir,
+                        group_size=args.group_size,
+                        fps=args.fps,
+                        model=args.model,
+                        overwrite=args.overwrite,
+                        comparison_mode="monster_exemplar",
+                        exemplars=exemplars,
+                        description_variant=variant,
+                        group_contexts=group_contexts,
+                    )
+            else:
+                run_round(
+                    client=client,
+                    round_name=round_name,
+                    seed=args.seed + round_number - 1,
+                    comparison_attempt=round_number,
+                    video_paths=target_video_paths,
+                    video_ids=video_ids,
+                    video_source_labels=video_source_labels,
+                    output_dir=output_dir,
+                    group_size=args.group_size,
+                    fps=args.fps,
+                    model=args.model,
+                    overwrite=args.overwrite,
+                    comparison_mode=comparison_mode,
+                    exemplars=exemplars,
+                )
 
     index = build_master_index(
-        video_paths=video_paths,
+        video_paths=target_video_paths,
         video_ids=video_ids,
-        videos_dir=videos_dir,
+        video_source_labels=video_source_labels,
         output_dir=output_dir,
+        round_names=round_names,
+        description_variants=list(MONSTER_VARIANTS) if comparison_mode == "monster" else None,
     )
     index_path = output_dir / "index.json"
     write_json(index_path, index)

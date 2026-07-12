@@ -8,11 +8,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Optional, TypeVar
+from typing import Any, Callable, Optional, TypeVar
 
 import numpy as np
 from dotenv import load_dotenv
@@ -32,15 +33,16 @@ DEFAULT_OUTPUT_DIRS = {
     "concatenated_values": Path("data/embeddings/descriptions_concatenated_values_v0"),
 }
 DESCRIPTION_FIELD_ORDER = [
+    "freeform_description",
     "body_emphasis",
-    "texture",
-    "musicality",
     "energy",
     "foundation_cues",
+    "musicality",
     "tempo_feel",
+    "texture",
     "salient_differences",
+    "embedding_summary",
     "salient_characteristics",
-    "freeform_description",
 ]
 TRANSIENT_API_ATTEMPTS = 3
 TRANSIENT_API_BACKOFF_SECONDS = 10
@@ -49,7 +51,7 @@ BATCH_SIZE = 32
 T = TypeVar("T")
 
 
-def load_json(path: Path) -> dict:
+def load_json(path: Path) -> Any:
     """Read a JSON file into a dictionary."""
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -60,17 +62,23 @@ def write_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def stable_json_text(data: dict) -> str:
+def stable_json_text(data: Any) -> str:
     """
     Serialize the description JSON exactly as it will be sent to the embedder.
     """
     return json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False)
 
 
-def concatenated_values_text(data: dict) -> str:
+def concatenated_values_text(data: Any) -> str:
     """
     Join description field values into one paragraph without JSON keys.
     """
+    if isinstance(data, str):
+        return data.strip()
+
+    if not isinstance(data, dict):
+        return str(data).strip()
+
     values = []
     for field in DESCRIPTION_FIELD_ORDER:
         value = data.get(field)
@@ -84,7 +92,7 @@ def concatenated_values_text(data: dict) -> str:
     return " ".join(values)
 
 
-def embedding_text(data: dict, text_mode: str) -> str:
+def embedding_text(data: Any, text_mode: str) -> str:
     """
     Build the exact text sent to the embedding model.
     """
@@ -105,15 +113,61 @@ def resolve_project_path(path: Path) -> Path:
     return (project_root / path).resolve()
 
 
+def parse_video_id_and_variant_from_path(
+    path: Path,
+    round_suffix: str,
+) -> tuple[str, Optional[str]]:
+    """
+    Derive video_id and optional description variant from a round JSON path.
+    """
+    stem = path.stem
+    if stem.endswith(round_suffix):
+        return stem[: -len(round_suffix)], None
+
+    variant_marker = f"{round_suffix}."
+    if variant_marker in stem:
+        video_id, variant = stem.rsplit(variant_marker, 1)
+        if video_id and variant:
+            return video_id, variant
+
+    return stem, None
+
+
 def video_id_from_path(path: Path, round_suffix: str) -> str:
     """
     Derive video_id from a filename stem by removing the expected round suffix.
     """
-    stem = path.stem
-    if stem.endswith(round_suffix):
-        return stem[: -len(round_suffix)]
+    video_id, _ = parse_video_id_and_variant_from_path(path, round_suffix)
+    return video_id
 
-    return stem
+
+def round_sort_key(path: Path) -> tuple[int, str]:
+    """Sort round directories numerically when named round1, round2, etc."""
+    match = re.fullmatch(r"round(\d+)", path.name)
+    if match:
+        return (int(match.group(1)), path.name)
+    return (sys.maxsize, path.name)
+
+
+def round_suffix_from_name(round_name: str) -> str:
+    """Return the filename suffix produced by get_descriptions.py for a round."""
+    match = re.fullmatch(r"round(\d+)", round_name)
+    if match:
+        return f".r{match.group(1)}"
+    return f".{round_name}"
+
+
+def discover_round_specs(input_dir: Path) -> list[tuple[str, str, str]]:
+    """Find every comparison round directory under the descriptions directory."""
+    round_dirs = [
+        path
+        for path in input_dir.iterdir()
+        if path.is_dir() and re.fullmatch(r"round\d+", path.name)
+    ]
+    return [
+        (path.name, path.name, round_suffix_from_name(path.name))
+        for path in sorted(round_dirs, key=round_sort_key)
+    ]
 
 
 def short_stable_suffix(text: str) -> str:
@@ -135,33 +189,36 @@ def collect_round_records(
         return []
 
     records = []
-    seen_video_ids: dict[str, int] = {}
-    duplicate_counts: dict[str, int] = {}
+    seen_record_keys: dict[tuple[str, Optional[str]], int] = {}
+    duplicate_counts: dict[tuple[str, Optional[str]], int] = {}
 
     for path in sorted(round_dir.rglob("*.json")):
         if path.name.startswith("_"):
             continue
 
         relative_path = path.relative_to(input_dir)
-        if not path.stem.endswith(round_suffix):
+        video_id, variant = parse_video_id_and_variant_from_path(path, round_suffix)
+        if not path.stem.endswith(round_suffix) and variant is None:
             print(
                 f"Warning: {relative_path} does not end with expected suffix "
                 f"{round_suffix!r}; using {path.stem!r} as video_id.",
                 file=sys.stderr,
             )
 
-        video_id = video_id_from_path(path, round_suffix)
         description_json = load_json(path)
         text = embedding_text(description_json, text_mode)
         embedding_id = f"{video_id}__{round_name}"
+        if variant:
+            embedding_id = f"{embedding_id}__{variant}"
 
-        seen_video_ids[video_id] = seen_video_ids.get(video_id, 0) + 1
-        if seen_video_ids[video_id] > 1:
-            duplicate_counts[video_id] = duplicate_counts.get(video_id, 1) + 1
+        record_key = (video_id, variant)
+        seen_record_keys[record_key] = seen_record_keys.get(record_key, 0) + 1
+        if seen_record_keys[record_key] > 1:
+            duplicate_counts[record_key] = duplicate_counts.get(record_key, 1) + 1
             suffix = short_stable_suffix(str(relative_path))
             embedding_id = f"{embedding_id}__{suffix}"
             print(
-                f"Warning: duplicate video_id {video_id!r} in {round_name}; "
+                f"Warning: duplicate record {record_key!r} in {round_name}; "
                 f"using embedding_id {embedding_id!r}.",
                 file=sys.stderr,
             )
@@ -171,6 +228,7 @@ def collect_round_records(
                 "embedding_id": embedding_id,
                 "video_id": video_id,
                 "round": round_name,
+                "variant": variant or "default",
                 "source_json_path": str(relative_path),
                 "text_mode": text_mode,
                 "text": text,
@@ -182,17 +240,22 @@ def collect_round_records(
 
 def collect_records(
     input_dir: Path,
-    round1_dir: str,
-    round2_dir: str,
-    round1_suffix: str,
-    round2_suffix: str,
+    round_specs: list[tuple[str, str, str]],
     text_mode: str,
 ) -> list[dict]:
-    """Collect round1 and round2 description records."""
-    return [
-        *collect_round_records(input_dir, round1_dir, "round1", round1_suffix, text_mode),
-        *collect_round_records(input_dir, round2_dir, "round2", round2_suffix, text_mode),
-    ]
+    """Collect description records from every configured comparison round."""
+    records = []
+    for round_dir, round_name, round_suffix in round_specs:
+        records.extend(
+            collect_round_records(
+                input_dir,
+                round_dir,
+                round_name,
+                round_suffix,
+                text_mode,
+            )
+        )
+    return records
 
 
 def load_existing_embeddings(path: Path) -> dict:
@@ -392,7 +455,13 @@ def normalize_matrix(matrix: np.ndarray) -> np.ndarray:
     Cosine similarity compares whether two vectors point in similar directions,
     regardless of their raw length.
     """
-    matrix = np.nan_to_num(np.asarray(matrix, dtype=np.float64), copy=False)
+    matrix = np.nan_to_num(
+        np.asarray(matrix, dtype=np.float64),
+        copy=False,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
     return matrix / norms
@@ -408,6 +477,87 @@ def cosine_similarity_matrix(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 def records_matrix(records: list[dict]) -> np.ndarray:
     """Convert record embeddings to a numpy matrix."""
     return np.asarray([record["embedding"] for record in records], dtype=float)
+
+
+def vector_distribution_stats(values: np.ndarray) -> dict[str, Optional[float]]:
+    """Return compact descriptive stats for a vector of similarity values."""
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values)]
+    if len(values) == 0:
+        return {
+            "mean": None,
+            "median": None,
+            "std": None,
+            "min": None,
+            "p05": None,
+            "p25": None,
+            "p75": None,
+            "p95": None,
+            "max": None,
+        }
+
+    return {
+        "mean": float(np.mean(values)),
+        "median": float(np.median(values)),
+        "std": float(np.std(values)),
+        "min": float(np.min(values)),
+        "p05": float(np.percentile(values, 5)),
+        "p25": float(np.percentile(values, 25)),
+        "p75": float(np.percentile(values, 75)),
+        "p95": float(np.percentile(values, 95)),
+        "max": float(np.max(values)),
+    }
+
+
+def embedding_spread_stats(records: list[dict]) -> dict:
+    """
+    Quantify whether embeddings are spread out or collapsing together.
+
+    High cross-video cosine similarities suggest the fixed description structure
+    may be making different videos look too similar. For unit-normalized vectors,
+    a centroid norm near 1.0 also means the vectors point in nearly the same
+    direction; lower values mean more spread.
+    """
+    matrix = records_matrix(records)
+    normalized = normalize_matrix(matrix)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        sim = normalized @ normalized.T
+    sim = np.nan_to_num(sim, nan=0.0, posinf=0.0, neginf=0.0)
+    num_records = len(records)
+
+    off_diagonal_mask = ~np.eye(num_records, dtype=bool)
+    video_ids = np.asarray([record["video_id"] for record in records])
+    cross_video_mask = off_diagonal_mask & (video_ids[:, None] != video_ids[None, :])
+    same_video_mask = off_diagonal_mask & (video_ids[:, None] == video_ids[None, :])
+
+    centroid = np.mean(normalized, axis=0)
+    centroid_norm = float(np.linalg.norm(centroid))
+    centroid_direction = normalize_matrix(centroid.reshape(1, -1))
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        centroid_similarities = normalized @ centroid_direction.T
+    centroid_similarities = np.nan_to_num(
+        centroid_similarities,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+
+    centered = normalized - np.mean(normalized, axis=0)
+    singular_values = np.linalg.svd(centered, compute_uv=False)
+    variance = singular_values**2
+    total_variance = float(np.sum(variance))
+    first_pc_variance_percent = (
+        100.0 * float(variance[0]) / total_variance if total_variance else None
+    )
+
+    return {
+        "all_pairwise": vector_distribution_stats(sim[off_diagonal_mask]),
+        "cross_video_pairwise": vector_distribution_stats(sim[cross_video_mask]),
+        "same_video_pairwise": vector_distribution_stats(sim[same_video_mask]),
+        "centroid_norm": centroid_norm,
+        "similarity_to_centroid": vector_distribution_stats(centroid_similarities.ravel()),
+        "first_pc_variance_percent": first_pc_variance_percent,
+    }
 
 
 def percentile_from_rank(rank: int, num_candidates: int) -> float:
@@ -590,6 +740,21 @@ def format_float(value: Optional[float]) -> str:
     return f"{value:.6f}"
 
 
+def format_distribution(stats: dict[str, Optional[float]]) -> list[str]:
+    """Format a similarity distribution for summary.txt."""
+    return [
+        f"mean: {format_float(stats['mean'])}",
+        f"median: {format_float(stats['median'])}",
+        f"std: {format_float(stats['std'])}",
+        f"min: {format_float(stats['min'])}",
+        f"p05: {format_float(stats['p05'])}",
+        f"p25: {format_float(stats['p25'])}",
+        f"p75: {format_float(stats['p75'])}",
+        f"p95: {format_float(stats['p95'])}",
+        f"max: {format_float(stats['max'])}",
+    ]
+
+
 def write_summary(
     records: list[dict],
     output_path: Path,
@@ -600,6 +765,11 @@ def write_summary(
     same_video_stats: dict,
 ) -> None:
     """Write a compact text report for the embedding diagnostic."""
+    rounds = sorted({record["round"] for record in records})
+    record_counts_by_round = {
+        round_name: sum(1 for record in records if record["round"] == round_name)
+        for round_name in rounds
+    }
     round1_records = [record for record in records if record["round"] == "round1"]
     round2_records = [record for record in records if record["round"] == "round2"]
     round1_video_ids = {record["video_id"] for record in round1_records}
@@ -629,16 +799,38 @@ def write_summary(
         if true_match_ranks
         else 0.0
     )
+    spread_stats = embedding_spread_stats(records)
+    cross_video_stats = spread_stats["cross_video_pairwise"]
 
     lines = [
         "DanceVerse Embedding Diagnostic",
+        "",
+        "============================================================",
+        "Quick Summary",
+        "============================================================",
+        "",
+        "1. same-video similarity",
+        f"mean: {format_float(mean_similarity)}",
+        f"min: {format_float(min_similarity)}",
+        f"max: {format_float(max_similarity)}",
+        f"true round2 match rank 1: {rank1_percent:.2f}%",
+        f"true round2 match rank <= 5: {rank5_percent:.2f}%",
+        "",
+        "2. cross-video similarity",
+        f"mean: {format_float(cross_video_stats['mean'])}",
+        f"min: {format_float(cross_video_stats['min'])}",
+        f"max: {format_float(cross_video_stats['max'])}",
+        "",
+        "============================================================",
+        "Detailed Report",
+        "============================================================",
         "",
         f"embedding model: {model}",
         f"text mode: {text_mode}",
         f"input dir: {input_dir}",
         f"number of records: {len(records)}",
-        f"number of round1 records: {len(round1_records)}",
-        f"number of round2 records: {len(round2_records)}",
+        "records by round:",
+        *(f"- {round_name}: {count}" for round_name, count in record_counts_by_round.items()),
         f"number of unique videos: {len(all_video_ids)}",
         f"number of videos with both round1 and round2: {len(videos_with_both)}",
         f"embedding dimensionality: {dimensionality}",
@@ -651,6 +843,25 @@ def write_summary(
         "",
         f"true round2 match rank 1: {rank1_percent:.2f}%",
         f"true round2 match rank <= 5: {rank5_percent:.2f}%",
+        "",
+        "overall embedding spread:",
+        "all pairwise cosine similarities, excluding self-pairs:",
+        *format_distribution(spread_stats["all_pairwise"]),
+        "",
+        "cross-video pairwise cosine similarities, excluding same-video pairs:",
+        *format_distribution(spread_stats["cross_video_pairwise"]),
+        "",
+        "same-video pairwise cosine similarities, across any available rounds:",
+        *format_distribution(spread_stats["same_video_pairwise"]),
+        "",
+        "centroid/collapse diagnostics:",
+        f"centroid norm: {format_float(spread_stats['centroid_norm'])}",
+        "similarity to centroid:",
+        *format_distribution(spread_stats["similarity_to_centroid"]),
+        (
+            "first principal component variance: "
+            f"{format_float(spread_stats['first_pc_variance_percent'])}%"
+        ),
         "",
         "videos missing round1:",
         *(f"- {video_id}" for video_id in missing_round1),
@@ -742,8 +953,8 @@ def parse_args() -> argparse.Namespace:
     default_model = os.getenv("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
     parser = argparse.ArgumentParser(
         description=(
-            "Embed raw DanceVerse round-description JSON files and check "
-            "round1/round2 same-video similarity."
+            "Embed raw DanceVerse comparison-round JSON files and check "
+            "round agreement."
         )
     )
     parser.add_argument("--input-dir", type=Path, default=Path("data/descriptions"))
@@ -759,10 +970,15 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_TEXT_MODE,
         help="direct_json embeds stable JSON; concatenated_values embeds only JSON values joined as a paragraph.",
     )
-    parser.add_argument("--round1-dir", default="round1")
-    parser.add_argument("--round2-dir", default="round2")
-    parser.add_argument("--round1-suffix", default=".r1")
-    parser.add_argument("--round2-suffix", default=".r2")
+    parser.add_argument(
+        "--round-dir",
+        action="append",
+        default=None,
+        help=(
+            "Comparison round directory to include. May be passed more than once. "
+            "Defaults to all roundN directories under --input-dir."
+        ),
+    )
     parser.add_argument("--model", default=default_model)
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
@@ -777,13 +993,20 @@ def main() -> None:
     input_dir = resolve_project_path(args.input_dir)
     output_dir = resolve_project_path(args.output_dir or DEFAULT_OUTPUT_DIRS[args.text_mode])
     embeddings_path = output_dir / "embeddings.json"
+    if args.round_dir:
+        round_specs = [
+            (round_dir, round_dir, round_suffix_from_name(round_dir))
+            for round_dir in args.round_dir
+        ]
+    else:
+        round_specs = discover_round_specs(input_dir)
+
+    if not round_specs:
+        raise ValueError(f"No comparison round directories found under {input_dir}.")
 
     records = collect_records(
         input_dir=input_dir,
-        round1_dir=args.round1_dir,
-        round2_dir=args.round2_dir,
-        round1_suffix=args.round1_suffix,
-        round2_suffix=args.round2_suffix,
+        round_specs=round_specs,
         text_mode=args.text_mode,
     )
     if args.max_records is not None:

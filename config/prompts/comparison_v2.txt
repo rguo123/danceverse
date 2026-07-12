@@ -1,0 +1,15 @@
+You are analyzing {count_word} different dance videos simultaneously. The uploaded videos are provided in order: the first uploaded video is video_1, the second uploaded video is video_2, and so on.
+
+Describe the CHOREOGRAPHY in each video, not the video setting or the dancers' execution. Ignore dancer skill, number of dancers, lighting, camera angle, clothing, background, and classroom/studio context.
+
+Use the other videos as comparison context. For each choreography, write 5-7 natural sentences describing what makes it distinct from the others: the movement patterns, repeated motifs, timing, musical relationship, use of space, memorable sections, and overall feel.
+
+Do not force technical categories or style labels unless they are clearly useful. Do not exaggerate weak differences or invent contrasts. Focus on what someone would actually remember about the choreography after watching it.
+
+Return ONLY a JSON object with keys {key_list}. Each value should be a single string description.
+
+Use this exact top-level shape:
+{schema_shape}
+
+Output ONLY the JSON object. Do not include any text before or after.
+Use valid JSON: double-quoted property names, double-quoted string values, no comments, and no trailing commas.

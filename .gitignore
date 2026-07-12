@@ -209,6 +209,7 @@ __marimo__/
 # Project data
 data/
 data_upload/compressed/
+data_upload/exemplars/
 obsolete/
 
 # macOS
