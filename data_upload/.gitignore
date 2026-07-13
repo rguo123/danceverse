@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.log
+work/
+downloads/
+*.mp4
+*.info.json
+metadata.csv
+nohup.out
+work_dryrun/
+scrape.log

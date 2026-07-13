@@ -1,9 +1,14 @@
 # DanceVerse R2 Uploader
 
-Two small Python scripts:
+Three small Python scripts:
 
 - `compress.py` — shrink raw dance videos to a research-friendly size before upload.
 - `upload.py` — push videos (and optional JSON metadata) to the `danceverse` Cloudflare R2 bucket, under `videos/`.
+- `scrape_endance.py` — scrape the En Dance Studio YouTube channel: download (≤120s videos only, anonymous yt-dlp, throttled), re-encode to 720p H.264, upload to `en-dance/` in the bucket, and maintain an `en-dance/metadata.csv` (choreographer / song / artist / studio parsed from titles, plus upload date, views, likes). Re-runs resume automatically. See the script docstring for usage; typical overnight run:
+
+  ```
+  nohup python3 scrape_endance.py --limit 500 >> scrape.log 2>&1 &
+  ```
 
 The typical flow is **compress, then upload**.
 
