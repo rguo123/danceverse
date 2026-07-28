@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 # ----- Configuration (edit here to change defaults) -----
 BUCKET = "danceverse"
 ENDPOINT = "https://d735336e9f60aabc9871e1752beab990.r2.cloudflarestorage.com"
-PREFIX = "videos/"  # Folder inside the bucket. Keep the trailing slash.
+PREFIX = "en-dance/" # "videos/"  # Folder inside the bucket. Keep the trailing slash.
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 # --------------------------------------------------------
 

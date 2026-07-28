@@ -21,6 +21,9 @@ from google.genai import types
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "config" / "prompts"
 PROMPT_VERSION_PATTERN = re.compile(r"^(?P<name>.+)_v(?P<version>\d+)\.txt$")
+NO_AUDIO_PROMPT_VERSION_PATTERN = re.compile(
+    r"^(?P<name>.+)_v(?P<version>\d+)_no_audio\.txt$"
+)
 COMPARISON_PROMPT_NAME = "comparison"
 COMPARISON_EXEMPLAR_PROMPT_NAME = "comparison_exemplar"
 COMPARISON_MODES = ("random", "exemplar", "monster")
@@ -40,8 +43,13 @@ COMPARISON_SCHEMA_FIELDS = [
     "texture",
     "salient_differences",
 ]
+NO_AUDIO_COMPARISON_SCHEMA_FIELDS = [
+    field for field in COMPARISON_SCHEMA_FIELDS if field != "musicality"
+]
 TRANSIENT_API_ATTEMPTS = 3
 TRANSIENT_API_BACKOFF_SECONDS = 10
+INVALID_JSON_ATTEMPTS = 4
+INVALID_JSON_BACKOFF_SECONDS = 5
 GEMINI_REQUEST_TIMEOUT_MS = 120_000
 
 T = TypeVar("T")
@@ -133,7 +141,25 @@ def find_video_files(videos_dir: Path) -> list[Path]:
     return sorted(path for path in videos_dir.rglob("*.mp4") if path.is_file())
 
 
-def build_video_id_map(video_paths: list[Path], videos_dir: Path) -> dict[Path, str]:
+def containing_root(path: Path, roots: list[Path]) -> Optional[Path]:
+    """
+    Return the most specific configured root containing path.
+    """
+    containing_roots = []
+    for root in roots:
+        try:
+            path.relative_to(root)
+        except ValueError:
+            continue
+        containing_roots.append(root)
+
+    if not containing_roots:
+        return None
+
+    return max(containing_roots, key=lambda root: len(root.parts))
+
+
+def build_video_id_map(video_paths: list[Path], video_roots: list[Path]) -> dict[Path, str]:
     """
     Prefer filename stems, but use relative-path stems when duplicate names exist.
     """
@@ -146,8 +172,12 @@ def build_video_id_map(video_paths: list[Path], videos_dir: Path) -> dict[Path, 
         if stem_counts[video_path.stem] == 1:
             video_id = video_path.stem
         else:
-            relative_stem = video_path.relative_to(videos_dir).with_suffix("")
-            video_id = "__".join(relative_stem.parts)
+            root = containing_root(video_path, video_roots)
+            if root is None:
+                video_id = video_path.stem
+            else:
+                relative_stem = video_path.relative_to(root).with_suffix("")
+                video_id = "__".join([root.name, *relative_stem.parts])
 
         video_ids[video_path] = video_id
 
@@ -214,11 +244,18 @@ def path_label(path: Path, root: Path) -> str:
         return str(path)
 
 
-def build_video_source_labels(video_paths: list[Path], root: Path) -> dict[Path, str]:
+def build_video_source_labels(video_paths: list[Path], roots: list[Path]) -> dict[Path, str]:
     """
     Build local source labels without exposing them to Gemini.
     """
-    return {path: path_label(path, root) for path in video_paths}
+    labels = {}
+    for path in video_paths:
+        root = containing_root(path, roots)
+        if root is None:
+            labels[path] = str(path)
+        else:
+            labels[path] = f"{root.name}/{path_label(path, root)}"
+    return labels
 
 
 def select_exemplar_videos(
@@ -358,9 +395,9 @@ def prompt_uses_field_schema(template: str) -> bool:
     return "Each video key should contain these fields:" in template
 
 
-def create_downsampled_video(video_path: Path, fps: float) -> Path:
+def create_downsampled_video(video_path: Path, fps: float, no_audio: bool = False) -> Path:
     """
-    Create a temporary low-FPS MP4 while preserving the original audio stream.
+    Create a temporary low-FPS MP4, optionally stripping the audio stream.
     """
     if fps <= 0:
         raise ValueError("--fps must be greater than 0.")
@@ -386,10 +423,12 @@ def create_downsampled_video(video_path: Path, fps: float) -> Path:
         "veryfast",
         "-crf",
         "23",
-        "-c:a",
-        "copy",
-        str(output_path),
     ]
+    if no_audio:
+        command.extend(["-an"])
+    else:
+        command.extend(["-c:a", "copy"])
+    command.append(str(output_path))
 
     try:
         subprocess.run(command, capture_output=True, text=True, check=True)
@@ -463,7 +502,7 @@ def read_prompt_template(path: Path) -> str:
         raise FileNotFoundError(f"Prompt template not found: {path}") from error
 
 
-def latest_prompt_template_path(prompt_name: str) -> Path:
+def latest_prompt_template_path(prompt_name: str, no_audio: bool = False) -> Path:
     """
     Return the highest versioned prompt path, falling back to the unversioned file.
 
@@ -471,9 +510,11 @@ def latest_prompt_template_path(prompt_name: str) -> Path:
     comparison.txt. This keeps prompt iteration in config/prompts explicit while
     letting the pipeline use the latest version by default.
     """
+    suffix = "_no_audio" if no_audio else ""
+    pattern = NO_AUDIO_PROMPT_VERSION_PATTERN if no_audio else PROMPT_VERSION_PATTERN
     candidates: list[tuple[int, Path]] = []
-    for path in PROMPTS_DIR.glob(f"{prompt_name}_v*.txt"):
-        match = PROMPT_VERSION_PATTERN.match(path.name)
+    for path in PROMPTS_DIR.glob(f"{prompt_name}_v*{suffix}.txt"):
+        match = pattern.match(path.name)
         if not match or match.group("name") != prompt_name:
             continue
         candidates.append((int(match.group("version")), path))
@@ -481,13 +522,14 @@ def latest_prompt_template_path(prompt_name: str) -> Path:
     if candidates:
         return max(candidates, key=lambda item: item[0])[1]
 
-    return PROMPTS_DIR / f"{prompt_name}.txt"
+    return PROMPTS_DIR / f"{prompt_name}{suffix}.txt"
 
 
 def build_comparison_prompt(
     num_videos: int,
     prompt_name: str,
     response_video_count: Optional[int] = None,
+    no_audio: bool = False,
 ) -> str:
     """
     Build a prompt for comparing uploaded videos.
@@ -497,8 +539,11 @@ def build_comparison_prompt(
     video_keys = [f"video_{index}" for index in range(1, output_count + 1)]
     key_list = ", ".join(video_keys)
 
-    template = read_prompt_template(latest_prompt_template_path(prompt_name))
-    fields = COMPARISON_SCHEMA_FIELDS if prompt_uses_field_schema(template) else None
+    template = read_prompt_template(latest_prompt_template_path(prompt_name, no_audio=no_audio))
+    schema_fields = (
+        NO_AUDIO_COMPARISON_SCHEMA_FIELDS if no_audio else COMPARISON_SCHEMA_FIELDS
+    )
+    fields = schema_fields if prompt_uses_field_schema(template) else None
     schema_shape = top_level_schema_shape(video_keys, fields=fields)
 
     return template.format(
@@ -613,6 +658,7 @@ def upload_processed_videos(
     client: genai.Client,
     video_paths: list[Path],
     fps: float,
+    no_audio: bool = False,
 ) -> tuple[list[types.File], list[Path]]:
     """
     Downsample and upload videos, returning uploaded File objects and temp paths.
@@ -622,7 +668,7 @@ def upload_processed_videos(
 
     try:
         for video_path in video_paths:
-            processed_path = create_downsampled_video(video_path, fps)
+            processed_path = create_downsampled_video(video_path, fps, no_audio=no_audio)
             processed_paths.append(processed_path)
 
             uploaded_file = retry_transient_api_call(
@@ -659,6 +705,18 @@ def cleanup_uploads_and_temp_files(
         processed_path.unlink(missing_ok=True)
 
 
+def fallback_fps_values(fps: float) -> list[float]:
+    """
+    Return lower-FPS fallbacks for groups that repeatedly produce empty responses.
+    """
+    candidates = [fps, min(fps, 5.0), min(fps, 2.0)]
+    values: list[float] = []
+    for candidate in candidates:
+        if candidate > 0 and all(abs(candidate - value) > 0.001 for value in values):
+            values.append(candidate)
+    return values
+
+
 def group_context(
     group: list[Path],
     video_ids: dict[Path, str],
@@ -670,6 +728,7 @@ def group_context(
     grouping_mode: str = "random",
     comparison_attempt: Optional[int] = None,
     description_variant: Optional[str] = None,
+    no_audio: bool = False,
 ) -> dict:
     """
     Build stable metadata for one comparison group.
@@ -688,6 +747,7 @@ def group_context(
         "grouping_mode": grouping_mode,
         "comparison_attempt": comparison_attempt,
         "description_variant": description_variant,
+        "no_audio": no_audio,
         "write_video_keys": write_video_keys or list(videos),
         "videos": videos,
     }
@@ -768,31 +828,169 @@ def run_comparison_group(
     raw_response_path: Path,
     prompt_name: str,
     response_video_count: Optional[int] = None,
+    no_audio: bool = False,
 ) -> dict:
     """
     Upload one group and ask Gemini for comparison descriptions.
     """
-    uploaded_files: list[types.File] = []
-    processed_paths: list[Path] = []
+    prompt = build_comparison_prompt(
+        len(group),
+        prompt_name=prompt_name,
+        response_video_count=response_video_count,
+        no_audio=no_audio,
+    )
+    group_label = ", ".join(path.name for path in group)
+    last_parse_error: Optional[Exception] = None
 
-    try:
-        uploaded_files, processed_paths = upload_processed_videos(client, group, fps)
-        prompt = build_comparison_prompt(
-            len(group),
+    for fps_attempt in fallback_fps_values(fps):
+        uploaded_files: list[types.File] = []
+        processed_paths: list[Path] = []
+
+        try:
+            uploaded_files, processed_paths = upload_processed_videos(
+                client,
+                group,
+                fps_attempt,
+                no_audio=no_audio,
+            )
+            if abs(fps_attempt - fps) > 0.001:
+                print(
+                    f"Retrying comparison group for {group_label} at "
+                    f"{fps_attempt:g} fps.",
+                    file=sys.stderr,
+                )
+
+            for attempt in range(1, INVALID_JSON_ATTEMPTS + 1):
+                response = retry_transient_api_call(
+                    f"generating comparison group for {group_label}",
+                    lambda: client.models.generate_content(
+                        model=model,
+                        contents=[prompt, *uploaded_files],
+                        config=json_generation_config(),
+                    ),
+                )
+
+                try:
+                    return parse_response_json(response.text or "", raw_response_path)
+                except ValueError as error:
+                    if not (response.text or ""):
+                        debug_path = raw_response_path.with_name(
+                            f"{raw_response_path.stem}_response_debug"
+                            f"{raw_response_path.suffix}"
+                        )
+                        debug_path.write_text(repr(response), encoding="utf-8")
+
+                    last_parse_error = error
+                    if attempt == INVALID_JSON_ATTEMPTS:
+                        break
+
+                    sleep_seconds = INVALID_JSON_BACKOFF_SECONDS * attempt
+                    print(
+                        f"Warning: invalid/empty JSON during comparison group for "
+                        f"{group_label} (attempt {attempt}/{INVALID_JSON_ATTEMPTS}). "
+                        f"Retrying in {sleep_seconds}s.",
+                        file=sys.stderr,
+                    )
+                    time.sleep(sleep_seconds)
+        finally:
+            cleanup_uploads_and_temp_files(client, uploaded_files, processed_paths)
+
+        print(
+            f"Warning: comparison group for {group_label} did not return valid JSON "
+            f"at {fps_attempt:g} fps.",
+            file=sys.stderr,
+        )
+
+    raise ValueError(
+        "Gemini did not return valid JSON after FPS fallbacks for "
+        f"{group_label}."
+    ) from last_parse_error
+
+
+def rescue_anchor_videos(
+    target: Path,
+    failed_group: list[Path],
+    video_paths: list[Path],
+    count: int = 2,
+) -> list[Path]:
+    """
+    Pick stable comparison anchors when an exact random group fails repeatedly.
+    """
+    anchors = [path for path in video_paths if path not in failed_group and path != target]
+    if len(anchors) < count:
+        anchors.extend(path for path in failed_group if path != target)
+    return anchors[:count]
+
+
+def run_random_group_rescue(
+    client: genai.Client,
+    group: list[Path],
+    video_paths: list[Path],
+    video_ids: dict[Path, str],
+    video_source_labels: dict[Path, str],
+    round_dir: Path,
+    round_name: str,
+    group_index: int,
+    seed: Optional[int],
+    comparison_attempt: int,
+    description_variant: Optional[str],
+    raw_stem: str,
+    model: str,
+    fps: float,
+    prompt_name: str,
+    group_contexts: list[dict],
+    no_audio: bool = False,
+) -> dict[str, Any]:
+    """
+    Recover a failed random group by describing each target with stable anchors.
+    """
+    descriptions_by_video: dict[str, Any] = {}
+
+    for target_index, target in enumerate(group, start=1):
+        rescue_group = [target, *rescue_anchor_videos(target, group, video_paths)]
+        rescue_raw_path = (
+            round_dir / f"{raw_stem}.rescue_{target_index}_raw_response.txt"
+        )
+        rescue_context = group_context(
+            rescue_group,
+            video_ids,
+            video_source_labels,
+            round_name,
+            group_index,
+            seed,
+            write_video_keys=["video_1"],
+            grouping_mode="random_rescue",
+            comparison_attempt=comparison_attempt,
+            description_variant=description_variant,
+            no_audio=no_audio,
+        )
+        group_contexts.append(rescue_context)
+
+        print(
+            f"RESCUE {round_name} group {group_index:03d} video {target_index}: "
+            + ", ".join(video_ids[path] for path in rescue_group)
+        )
+        result = run_comparison_group(
+            client,
+            rescue_group,
+            model,
+            fps,
+            rescue_raw_path,
             prompt_name=prompt_name,
-            response_video_count=response_video_count,
+            response_video_count=None,
+            no_audio=no_audio,
         )
-        response = retry_transient_api_call(
-            f"generating comparison group for {', '.join(path.name for path in group)}",
-            lambda: client.models.generate_content(
-                model=model,
-                contents=[prompt, *uploaded_files],
-                config=json_generation_config(),
-            ),
+        descriptions_by_video.update(
+            write_round_descriptions(
+                round_dir,
+                round_name,
+                result,
+                rescue_context,
+            )
         )
-        return parse_response_json(response.text or "", raw_response_path)
-    finally:
-        cleanup_uploads_and_temp_files(client, uploaded_files, processed_paths)
+        write_group_contexts(round_dir, round_name, group_contexts)
+
+    return descriptions_by_video
 
 
 def run_round(
@@ -812,6 +1010,7 @@ def run_round(
     exemplars: list[Path],
     description_variant: Optional[str] = None,
     group_contexts: Optional[list[dict]] = None,
+    no_audio: bool = False,
 ) -> dict[str, Any]:
     """
     Run one comparison-description round and return descriptions by video_id.
@@ -868,6 +1067,7 @@ def run_round(
             grouping_mode=grouping_mode,
             comparison_attempt=comparison_attempt,
             description_variant=description_variant,
+            no_audio=no_audio,
         )
         group_contexts.append(context)
 
@@ -930,8 +1130,52 @@ def run_round(
                 raw_response_path,
                 prompt_name=prompt_name,
                 response_video_count=response_video_count,
+                no_audio=no_audio,
             )
         except Exception as error:
+            if grouping_mode == "random":
+                print(
+                    f"Warning: failed exact random group {group_index:03d}; "
+                    "trying per-video rescue comparisons.",
+                    file=sys.stderr,
+                )
+                try:
+                    written_descriptions = run_random_group_rescue(
+                        client,
+                        group,
+                        video_paths,
+                        video_ids,
+                        video_source_labels,
+                        round_dir,
+                        round_name,
+                        group_index,
+                        context_seed,
+                        comparison_attempt,
+                        description_variant,
+                        raw_stem,
+                        model,
+                        fps,
+                        prompt_name,
+                        group_contexts,
+                        no_audio=no_audio,
+                    )
+                except Exception as rescue_error:
+                    video_list = ", ".join(video_ids[path] for path in group)
+                    raise RuntimeError(
+                        f"Failed while rescuing {round_name}{variant_label} "
+                        f"group {group_index:03d} "
+                        f"({video_list})."
+                    ) from rescue_error
+
+                descriptions_by_video.update(written_descriptions)
+                write_group_contexts(round_dir, round_name, group_contexts)
+                print(
+                    f"WROTE {round_name}{variant_label} group "
+                    f"{group_index:03d} via rescue: "
+                    f"{len(written_descriptions)} per-video files"
+                )
+                continue
+
             video_list = ", ".join(video_ids[path] for path in group)
             raise RuntimeError(
                 f"Failed while processing {round_name}{variant_label} "
@@ -1008,7 +1252,17 @@ def parse_args() -> argparse.Namespace:
             "Get Danceverse video descriptions through comparison rounds."
         )
     )
-    parser.add_argument("--videos-dir", type=Path, default=Path("data_upload/compressed"))
+    parser.add_argument(
+        "--videos-dir",
+        type=Path,
+        action="append",
+        default=None,
+        help=(
+            "Directory of target .mp4 videos. May be passed more than once; "
+            "all videos are pooled before comparison groups are made. "
+            "Defaults to data_upload/compressed."
+        ),
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -1018,6 +1272,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fps", type=float, default=10)
     parser.add_argument("--model", default="gemini-2.5-pro")
+    parser.add_argument(
+        "--no-audio",
+        action="store_true",
+        help=(
+            "Use *_no_audio prompt templates, omit musicality from the output "
+            "schema, strip audio during preprocessing, and default to "
+            "data_upload/compressed_no_audio when --videos-dir is omitted."
+        ),
+    )
     parser.add_argument(
         "--comparison-rounds",
         type=int,
@@ -1075,7 +1338,15 @@ def main() -> None:
     """
     args = parse_args()
     comparison_mode = resolve_comparison_mode(args)
-    videos_dir = resolve_project_path(args.videos_dir)
+    default_videos_dir = (
+        Path("data_upload/compressed_no_audio")
+        if args.no_audio
+        else Path("data_upload/compressed")
+    )
+    videos_dirs = [
+        resolve_project_path(path)
+        for path in (args.videos_dir or [default_videos_dir])
+    ]
     exemplar_dir = resolve_project_path(args.exemplar_dir)
     output_dir = resolve_project_path(args.output_dir)
 
@@ -1089,16 +1360,24 @@ def main() -> None:
     if args.comparison_rounds < 1:
         raise ValueError("--comparison-rounds must be at least 1.")
 
-    if not videos_dir.exists():
-        raise FileNotFoundError(f"Video folder not found: {videos_dir}")
+    for videos_dir in videos_dirs:
+        if not videos_dir.exists():
+            raise FileNotFoundError(f"Video folder not found: {videos_dir}")
 
-    target_video_paths = find_video_files(videos_dir)
+    target_video_paths = []
+    for videos_dir in videos_dirs:
+        target_video_paths.extend(find_video_files(videos_dir))
+    target_video_paths = sorted(set(target_video_paths))
     if not target_video_paths:
-        print(f"No .mp4 videos found in {videos_dir}.")
+        print(
+            "No .mp4 videos found in "
+            + ", ".join(str(videos_dir) for videos_dir in videos_dirs)
+            + "."
+        )
         return
 
-    target_video_ids = build_video_id_map(target_video_paths, videos_dir)
-    target_source_labels = build_video_source_labels(target_video_paths, videos_dir)
+    target_video_ids = build_video_id_map(target_video_paths, videos_dirs)
+    target_source_labels = build_video_source_labels(target_video_paths, videos_dirs)
 
     exemplars: list[Path] = []
     exemplar_video_ids: dict[Path, str] = {}
@@ -1111,10 +1390,10 @@ def main() -> None:
         if not exemplar_video_paths:
             raise ValueError(f"No .mp4 exemplar videos found in {exemplar_dir}.")
 
-        exemplar_video_ids = build_video_id_map(exemplar_video_paths, exemplar_dir)
+        exemplar_video_ids = build_video_id_map(exemplar_video_paths, [exemplar_dir])
         exemplar_source_labels = build_video_source_labels(
             exemplar_video_paths,
-            exemplar_dir,
+            [exemplar_dir],
         )
         exemplars = select_exemplar_videos(
             exemplar_video_paths,
@@ -1141,18 +1420,31 @@ def main() -> None:
     video_ids = {**target_video_ids, **exemplar_video_ids}
     video_source_labels = {**target_source_labels, **exemplar_source_labels}
     if comparison_mode == "monster":
-        random_prompt_path = latest_prompt_template_path(COMPARISON_PROMPT_NAME)
-        exemplar_prompt_path = latest_prompt_template_path(COMPARISON_EXEMPLAR_PROMPT_NAME)
+        random_prompt_path = latest_prompt_template_path(
+            COMPARISON_PROMPT_NAME,
+            no_audio=args.no_audio,
+        )
+        exemplar_prompt_path = latest_prompt_template_path(
+            COMPARISON_EXEMPLAR_PROMPT_NAME,
+            no_audio=args.no_audio,
+        )
     else:
         comparison_prompt_name = prompt_name_for_comparison_mode(comparison_mode)
-        comparison_prompt_path = latest_prompt_template_path(comparison_prompt_name)
+        comparison_prompt_path = latest_prompt_template_path(
+            comparison_prompt_name,
+            no_audio=args.no_audio,
+        )
 
-    print(f"Found {len(target_video_paths)} target videos in {videos_dir}")
+    print(
+        f"Found {len(target_video_paths)} target videos in "
+        + ", ".join(str(videos_dir) for videos_dir in videos_dirs)
+    )
     if comparison_mode in {"exemplar", "monster"}:
         print(f"Found {len(exemplars)} exemplar videos in {exemplar_dir}")
         print("Exemplars: " + ", ".join(video_ids[path] for path in exemplars))
     print(f"Output directory: {output_dir}")
     print(f"Comparison mode: {comparison_mode}")
+    print(f"No audio mode: {args.no_audio}")
     if comparison_mode == "monster":
         print(f"Random comparison prompt: {random_prompt_path.name}")
         print(f"Exemplar comparison prompt: {exemplar_prompt_path.name}")
@@ -1185,6 +1477,7 @@ def main() -> None:
                         exemplars=exemplars,
                         description_variant=variant,
                         group_contexts=group_contexts,
+                        no_audio=args.no_audio,
                     )
                 for variant in MONSTER_EXEMPLAR_VARIANTS:
                     run_round(
@@ -1204,6 +1497,7 @@ def main() -> None:
                         exemplars=exemplars,
                         description_variant=variant,
                         group_contexts=group_contexts,
+                        no_audio=args.no_audio,
                     )
             else:
                 run_round(
@@ -1221,6 +1515,7 @@ def main() -> None:
                     overwrite=args.overwrite,
                     comparison_mode=comparison_mode,
                     exemplars=exemplars,
+                    no_audio=args.no_audio,
                 )
 
     index = build_master_index(
