@@ -218,6 +218,9 @@ def main():
     parser = argparse.ArgumentParser(description="Scrape En Dance Studio videos into R2.")
     parser.add_argument("--limit", type=int, default=500,
                         help="Max videos to upload this run (default: 500).")
+    parser.add_argument("--target-total", type=int, default=None,
+                        help="Stop once metadata.csv holds this many videos in total "
+                             "(overrides --limit; counts previously uploaded videos).")
     parser.add_argument("--scan", type=int, default=1500,
                         help="How many channel entries to scan (default: 1500).")
     parser.add_argument("--workdir", default="work",
@@ -240,6 +243,12 @@ def main():
     client = get_client()
     done_ids = load_existing_csv(client, csv_path)
     log(f"{len(done_ids)} video(s) already in metadata.csv - will be skipped.")
+    if args.target_total is not None:
+        args.limit = max(0, args.target_total - len(done_ids))
+        log(f"Target total {args.target_total}: uploading up to {args.limit} more this run.")
+        if args.limit == 0:
+            log("Target already reached - nothing to do.")
+            return
     if args.proxy:
         log(f"Routing yt-dlp through proxy: {args.proxy}")
     else:
