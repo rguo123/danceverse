@@ -9,3 +9,7 @@ metadata.csv
 nohup.out
 work_dryrun/
 scrape.log
+work_offstage/
+work_dryrun_offstage/
+scrape_offstage.log
+.claude/settings.local.json

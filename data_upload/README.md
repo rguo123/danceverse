@@ -1,16 +1,55 @@
 # DanceVerse R2 Uploader
 
-Three small Python scripts:
+Four small Python scripts:
 
 - `compress.py` — shrink raw dance videos to a research-friendly size before upload.
 - `upload.py` — push videos (and optional JSON metadata) to the `danceverse` Cloudflare R2 bucket, under `videos/`.
-- `scrape_endance.py` — scrape the En Dance Studio YouTube channel: download (≤120s videos only, anonymous yt-dlp, throttled), re-encode to 720p H.264, upload to `en-dance/` in the bucket, and maintain an `en-dance/metadata.csv` (choreographer / song / artist / studio parsed from titles, plus upload date, views, likes). Re-runs resume automatically. See the script docstring for usage; typical overnight run:
-
-  ```
-  nohup python3 scrape_endance.py --limit 500 >> scrape.log 2>&1 &
-  ```
+- `scrape_endance.py` — scrape the En Dance Studio YouTube channel into `en-dance/`.
+- `scrape_offstage.py` — scrape the Offstage Dance Studio YouTube channel into `offstage/`.
 
 The typical flow is **compress, then upload**.
+
+## Channel scrapers
+
+Both scrapers do the same thing: download with anonymous, throttled yt-dlp, re-encode to
+720p / 30fps H.264, upload to their own bucket prefix, and maintain a `metadata.csv`
+alongside the videos (choreographer / song / artist / studio parsed out of the title,
+plus upload date, views, likes). Re-runs resume automatically — anything already in
+`metadata.csv` or already in the bucket is skipped, so an interrupted run just needs
+the same command again.
+
+| Script | Channel | R2 prefix | Duration window |
+|---|---|---|---|
+| `scrape_endance.py` | `@endancestudio119` | `en-dance/` | ≤ 120s |
+| `scrape_offstage.py` | `@offstagebygrv` | `offstage/` | 20–90s |
+
+```
+# dry run — one video, keeps local files so you can inspect them
+python3 scrape_offstage.py --limit 1 --scan 40 --keep-local --workdir work_dryrun_offstage
+
+# check title-parse coverage without downloading anything
+python3 scrape_offstage.py --parse-only
+
+# typical overnight run
+nohup python3 scrape_offstage.py --target-total 1000 --scan 2000 >> scrape_offstage.log 2>&1 &
+```
+
+`--target-total` counts videos already in `metadata.csv`, so re-running the exact same
+command after an interruption picks up where it left off and stops at the target.
+
+**Expect to re-run.** YouTube's bot detection reliably kicks in after roughly 200 videos
+of anonymous downloading (`Sign in to confirm you're not a bot`). The scraper stops
+itself after 5 consecutive failures rather than hammering the site. Wait a while — or
+route through a VPN / `--proxy socks5://127.0.0.1:9050` — then re-run the same command.
+Reaching 1000 videos takes several sessions.
+
+Offstage titles look like
+`Derrique Daniels choreography to "Break It Off" by Rihanna at Offstage Dance Studio`.
+The parser in `scrape_offstage.py` handles the variants (`Choreography`/`K-pop cover`/
+`beginner heels choreography`, `by`/`BY`, a `(Remix)` note outside the quotes, a
+truncated `at Offstage`, and titles missing one quote) and also records a `category`
+column. It fully parses ~99.6% of in-window titles; the rest are dated class recordings
+with no metadata in the title, which still upload with their raw title and empty fields.
 
 ## What `upload.py` does
 
@@ -180,11 +219,16 @@ This folder should contain:
 ```
 upload.py            # uploads videos to R2
 compress.py          # shrinks videos before upload (optional but recommended)
+scrape_endance.py    # scrapes the En Dance Studio channel into en-dance/
+scrape_offstage.py   # scrapes the Offstage Dance Studio channel into offstage/
 requirements.txt     # Python dependencies (for upload.py)
 .env.example         # credentials template
 .env                 # your real credentials (you create this — don't share it)
 README.md            # this file
 ```
+
+The scrapers additionally need **yt-dlp** and **ffmpeg** on the system, not just the
+Python packages in `requirements.txt`.
 
 ---
 
