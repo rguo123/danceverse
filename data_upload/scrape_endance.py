@@ -68,7 +68,28 @@ CSV_FIELDS = [
     "upload_date", "duration_sec", "view_count", "like_count", "channel",
     "r2_key", "file_size_bytes", "scraped_at",
 ]
+
+# Per-video errors that will never succeed on a retry. They say nothing about
+# whether YouTube is throttling us, so they must not trip the failure breaker -
+# a cluster of adjacent age-gated or taken-down videos would otherwise halt an
+# otherwise healthy run. Anything unrecognised still counts, keeping the
+# breaker's protective default intact.
+PERMANENT_ERROR_SIGNATURES = (
+    "sign in to confirm your age",
+    "this video is not available",
+    "video unavailable",
+    "private video",
+    "video has been removed",
+    "has been terminated",
+    "members-only",
+    "join this channel",
+)
 # -------------------------
+
+
+def is_permanent_failure(msg):
+    m = str(msg).lower()
+    return any(sig in m for sig in PERMANENT_ERROR_SIGNATURES)
 
 
 def log(msg):
@@ -147,6 +168,16 @@ def list_channel_videos(scan_count, proxy):
     return videos
 
 
+def ytdlp_error(stderr):
+    """Pull the ERROR: line out of yt-dlp's stderr.
+
+    Tailing the last N chars is unreliable: the multi-line EJS/JS-runtime
+    warning is long enough to crowd the real error out of the window.
+    """
+    lines = [ln for ln in (stderr or "").splitlines() if ln.startswith("ERROR:")]
+    return lines[-1] if lines else (stderr or "")[-500:]
+
+
 def download_video(video_id, workdir, proxy):
     """Download one video (<=720p, anonymous, throttled). Returns (mp4_path, info)."""
     import json
@@ -167,7 +198,7 @@ def download_video(video_id, workdir, proxy):
         cmd += ["--proxy", proxy]
     res = subprocess.run(cmd, capture_output=True, text=True, env=YTDLP_ENV)
     if res.returncode != 0:
-        raise RuntimeError(f"yt-dlp failed: {res.stderr[-500:]}")
+        raise RuntimeError(f"yt-dlp failed: {ytdlp_error(res.stderr)}")
     mp4 = workdir / f"{video_id}_raw.mp4"
     info_path = workdir / f"{video_id}_raw.info.json"
     if not mp4.exists():
@@ -316,11 +347,14 @@ def main():
                 log("  + metadata.csv synced to R2")
         except Exception as e:
             failed += 1
-            consecutive_failures += 1
             log(f"  x failed: {e}")
-            if consecutive_failures >= 5:
-                log("5 consecutive failures - stopping (possible rate limit or block).")
-                break
+            if is_permanent_failure(e):
+                log("  - permanent per-video error, not counted toward the failure breaker")
+            else:
+                consecutive_failures += 1
+                if consecutive_failures >= 5:
+                    log("5 consecutive failures - stopping (possible rate limit or block).")
+                    break
         finally:
             if not args.keep_local:
                 for p in (raw, compressed, info_json):
